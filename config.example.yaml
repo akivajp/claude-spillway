@@ -233,12 +233,12 @@ direct_models:
 # ツール呼び出しができないモデルでは機能しない。追加前に実際にリクエストを投げて
 # 確認すること(docs/wsl-windows.ja.md の「フォールバック先モデルの選定」を参照)。
 model_mapping:
-  default: glm-5.3-flash:cloud  # 1M tokens / 1Mトークン
+  default: deepseek-v4.1-flash:cloud  # 1M tokens / 1Mトークン
   rules:
     - match: "claude-opus-*"
-      target: glm-5.3-flash:cloud  # 1M tokens / 1Mトークン
+      target: deepseek-v4.1-flash:cloud  # 1M tokens / 1Mトークン
     - match: "claude-sonnet-*"
-      target: glm-5.3-flash:cloud  # 1M tokens / 1Mトークン
+      target: deepseek-v4.1-flash:cloud  # 1M tokens / 1Mトークン
     - match: "claude-haiku-*"
       target: gemma4:31b-cloud  # 256K tokens / 256Kトークン
 
