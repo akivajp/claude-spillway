@@ -233,6 +233,13 @@ class Account:
     #: When a request from this account last passed through.
     #: このアカウントのリクエストが最後に通った時刻。
     last_request_at: float | None = None
+    #: Position in the order in which accounts were last used; higher is more
+    #: recent. Kept apart from the timestamp because a clock can tick too
+    #: coarsely (about 15 ms on Windows) to order two requests in a row.
+    #: アカウントが最後に使われた順番(大きいほど新しい)。時刻とは別に持つ。時計の
+    #: 刻みが粗く(Windowsでは約15ミリ秒)、続けて届いた2つのリクエストの前後を
+    #: 時刻では決められないことがあるため。
+    recency: int = 0
 
     @property
     def identified(self) -> bool:
@@ -274,6 +281,19 @@ class Account:
         return "default"
 
 
+def _recency(account: Account) -> tuple[int, float]:
+    """Sort key for "used most recently": the order first, the timestamp second.
+
+    An account restored from disk has no order yet in this run, so its saved
+    timestamp decides among such accounts.
+
+    「直近に使われた」順の並べ替えキー。順番を先に、時刻を次に見る。
+    ディスクから復元したアカウントは、今回の実行ではまだ順番を持たないので、
+    そうしたアカウント同士は保存されていた時刻で決まる。
+    """
+    return (account.recency, account.last_request_at or 0.0)
+
+
 class AccountRegistry:
     """The accounts seen so far, with a tracker each and a shared view of Ollama.
 
@@ -304,6 +324,9 @@ class AccountRegistry:
         # 認証情報の指紋 → アカウント。挿入順を保つので、古いものから捨てられる。
         # Credential fingerprint -> account. Insertion-ordered, so the oldest go first.
         self._by_credential: dict[str, Account] = {}
+        # 「直近に使われた順」を付けるための通し番号。
+        # Running counter behind the most-recently-used order.
+        self._sequence = 0
 
     # ------------------------------------------------------------------
     # 保存と復元 / saving and restoring
@@ -405,7 +428,7 @@ class AccountRegistry:
 
         最後にリクエストを送ってきたアカウント。
         """
-        return max(self._accounts, key=lambda account: account.last_request_at or 0.0)
+        return max(self._accounts, key=_recency)
 
     def label(self, account: Account) -> str:
         """A short name for display: enough to tell the accounts apart.
@@ -476,7 +499,7 @@ class AccountRegistry:
                         return None
                     account = self._claim_or_create(uuid)
                 self._bind(fingerprint, account)
-        account.last_request_at = time.time()
+        self._touch(account)
         return account
 
     def confirm(
@@ -539,8 +562,17 @@ class AccountRegistry:
         fingerprint = credential_fingerprint(headers)
         if fingerprint is not None:
             self._bind(fingerprint, other)
-        other.last_request_at = time.time()
+        self._touch(other)
         return other
+
+    def _touch(self, account: Account) -> None:
+        """Mark ``account`` as the one used most recently.
+
+        ``account`` を、直近に使われたアカウントとして記録する。
+        """
+        self._sequence += 1
+        account.recency = self._sequence
+        account.last_request_at = time.time()
 
     def _match_by_uuid(self, uuid: str | None) -> Account | None:
         if not uuid:
@@ -550,7 +582,7 @@ class AccountRegistry:
             return None
         # 複数ある(同じUUIDが複数組織にある)場合は、直近に使われた方を仮に選ぶ。
         # Several (one UUID across organizations): take the most recent as a guess.
-        return max(matches, key=lambda account: account.last_request_at or 0.0)
+        return max(matches, key=_recency)
 
     def _claim_or_create(self, uuid: str | None) -> Account:
         first = self._accounts[0]
@@ -567,7 +599,7 @@ class AccountRegistry:
         if len(self._accounts) > self._max_accounts:
             # 上限を超えたら、最も長く使われていないものを捨てる(今作ったものは除く)。
             # Over the cap: drop the least recently used, never the one just made.
-            stale = min(self._accounts[:-1], key=lambda item: item.last_request_at or 0.0)
+            stale = min(self._accounts[:-1], key=_recency)
             self._accounts.remove(stale)
             self._by_credential = {
                 key: value for key, value in self._by_credential.items() if value is not stale
