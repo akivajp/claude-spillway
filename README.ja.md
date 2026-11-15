@@ -36,6 +36,8 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 
 - アカウントは、Claude Codeがリクエスト本文に載せるアカウント識別子(`metadata.user_id` 内の `account_uuid`)と、レスポンスの `anthropic-organization-id`(組織)で見分けます。数時間ごとに更新されるOAuthトークンが変わっても、同じアカウントとして追い続けます。どちらも無い場合は、認証情報ごとに別のアカウントとして扱います。
 - ダッシュボードとTUIは、アカウントが2つ以上あるときだけ、Anthropicのカード(表)をアカウントごとに並べます。`/_spillway/status` の `accounts` に全アカウントの内訳が入り、最上位の `mode` / `anthropic` は直近に使われたアカウントの値です。
+- Fableだけの週次枠(Claude Codeが「Fable limit」と表示するもの)も、アカウントごとに表示します。Anthropicはこの枠を、Fableへのリクエストの応答にだけ `anthropic-ratelimit-unified-7d_oi-*` ヘッダーで返すため、値はFableを使ったときにしか更新されません(観測時刻を併せて表示します)。この枠が尽きても他のモデルは使えるので、フェイルオーバーの判定には使いません。
+- 各アカウントの直近の観測値(使用率・リセット時刻)は `~/.local/share/claude-spillway/accounts-state.json` に保存し、起動時に復元します。再起動の直後から、通信を待たずに全アカウントの残量が表示されます。リセット時刻を過ぎた窓は、回復済み(残量100%)として扱います。保存するのは識別子と観測値だけです。`quota.persist_readings: false` で無効にできます。
 - 認証情報は、これまでどおりメモリ上に控えるだけで保存しません。しばらく使われていないアカウントは、控えたトークンが失効した時点で残量の更新が止まり、次のリクエストで再開します。
 
 #### 新しいセッションを始めるアカウントを選ぶ
@@ -78,10 +80,11 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 | 1 | 環境変数 `CLAUDE_SPILLWAY_ACCOUNT=<名前>` | そのセッションだけ指定する |
 | 2 | `claude-spillway account pin <名前> [--path DIR] [--once]` | ディレクトリ(配下を含む)を固定する。`--once` は次の1セッションだけ |
 | 3 | 設定の `projects` | プロジェクトをアカウントに紐づける |
-| 4 | 残量が最も多いアカウント | 上のどれにも該当しない場合 |
+| 4 | 余裕が最も大きいアカウント | 上のどれにも該当しない場合 |
 
 - `CLAUDE_CONFIG_DIR` が既に設定されていれば、ラッパーは上書きしません。
 - 選んだプロファイルがサインイン済みの場合、ラッパーは環境変数 `CLAUDE_CODE_OAUTH_TOKEN`・`ANTHROPIC_AUTH_TOKEN`・`ANTHROPIC_API_KEY` を外して起動します。これらはプロファイルのサインインより優先されるため、残したままだと、どのプロファイルを選んでも同じアカウントで動いてしまいます。
+- 4の「余裕」は、アカウントごとに5時間窓・週次窓・Fableだけの週次枠の残量を比べ、最も少ないものを取った値です(アカウントは最初に尽きる窓までしか使えないため)。観測できていない窓は計算から外します。Fableを使わない場合は `consider_fable: false` でFableの枠を外せます。
 - 4では、最良のアカウントとの差が `prefer_margin_pct`(既定10ポイント)以内なら、先に書いたプロファイルを選びます。プロキシがまだ見ていないアカウントは満タンとして扱います。
 - 残量で選んだアカウントは、そのディレクトリでは `sticky_minutes`(既定300分)のあいだ使い続けます。エディタの拡張機能は1ウィンドウで複数のプロセスを起動するため、それらを同じアカウントに揃えるためです。そのアカウントの残量が少なくなれば、期限前でも選び直します。
 - `claude-spillway account list` で、各アカウントの残量と、現在のディレクトリで選ばれるアカウントを確認できます。判断の履歴は `~/.local/share/claude-spillway/launch.log` に残ります。
@@ -112,6 +115,16 @@ claude-spillway ollama-login
 
 Cookie未設定の場合、Ollama側のquotaは不明のままとなり、ルーティングはOllamaに余裕がある前提で動きます(`ollama_min_remaining_pct` のガードは働きません)。
 
+### Ollamaへ送らないモデル
+
+Ollama側に代わりになるものが無いモデルは、`routing.anthropic_only_models` に名前のパターンを書くと、フェイルオーバーの対象から外せます。該当するリクエストは、アカウントがフォールバック中でもAnthropicへ送り続けます。quotaが尽きていれば、Anthropicのレート制限エラーがそのまま返ります。
+
+```yaml
+routing:
+  anthropic_only_models:
+    - "claude-fable-*"
+```
+
 ### Ollama Cloudが使えない場合
 
 次のいずれかに該当する間、Ollama Cloudは「フェイルオーバー先として使えない」ものとして扱います。フェイルオーバーは行わず(Anthropicのquotaを最後まで使います)、ダッシュボードとTUIはOllamaのカードと閾値・ポリシーの表示を隠し、代わりに「フォールバック停止中」とその理由を表示します。
@@ -139,6 +152,8 @@ Cookie未設定の場合、Ollama側のquotaは不明のままとなり、ルー
 - `anthropic_first`(デフォルト) — Anthropicが逼迫するまで使い続け、逼迫したらフェイルオーバーする。従来の挙動
 - `weekly_balance` — 短い窓が両方とも余裕のある間(`balance_session_floor_pct`)は、**週次窓**の残量が多い方を優先する。相手側が `balance_margin_pct` 以上優っている場合のみ切り替えるため、拮抗した2者間で振動しない
 - `burn_rate_balance` — 窓ごとに「残量 ÷ (リセットまでの時間 ÷ 窓の全長)」を求め、バックエンドごとに最も逼迫した窓を採用し、その値が良い方を優先する。リセット時刻が不明な場合(セッションCookie未設定時のOllama)は「窓が始まったばかり」と仮定して最も甘く見積もるため、不明であることを根拠に焦りは生まない。`anthropic_priority_weight`(デフォルト1.1)により比較はClaudeサブスクリプション側に傾く。拮抗していればAnthropicが勝ち、約9%劣るまでトラフィックはOllamaへ移らない。ある側がリセットまでに使い切りそうなペースでquotaを消費している場合の安全弁として使う
+
+- `most_headroom` — 双方を「最も逼迫した窓」で比べ、余裕のある側を優先する。バックエンドは最初に尽きる窓までしか使えないので、観測できている窓の残量のうち最小のものを、その側の余裕とみなす(Anthropic: 5時間窓と週次窓。Ollama: セッション窓と週次窓。週次窓しか読めなければそれだけ)。`anthropic_priority_weight` と `balance_margin_pct` は他のポリシーと同じように働く。Fableだけの週次枠は比較に含めない
 
 ポリシーに関係なく、常時2つのガードが働きます。
 
@@ -293,7 +308,9 @@ Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windo
 | `quota.recovery_threshold_pct` | `20.0` | この残量%まで回復すると切り戻す |
 | `quota.probe_interval_seconds` | `60.0` | バックグラウンドプローブがquotaを再取得する間隔 |
 | `quota.use_usage_endpoint` | `true` | OAuth使用量エンドポイントからquotaを読む(quota消費なし) |
-| `routing.policy` | `anthropic_first` | `anthropic_first` / `weekly_balance` / `burn_rate_balance` |
+| `quota.persist_readings` | `true` | 各アカウントの直近の観測値をディスクに残し、起動時に復元する |
+| `routing.policy` | `anthropic_first` | `anthropic_first` / `weekly_balance` / `burn_rate_balance` / `most_headroom` |
+| `routing.anthropic_only_models` | `[]` | フェイルオーバーでOllamaへ送らないモデル名のパターン(例: `claude-fable-*`) |
 | `routing.anthropic_priority_weight` | `1.1` | burn_rate_balance: Anthropic側の優先度 |
 | `routing.ollama_min_remaining_pct` | `5.0` | Ollama側がこの残量%を下回ったらフェイルオーバーしない |
 | `routing.ollama_failure_threshold` | `5` | この回数連続で失敗したらAnthropicへ戻す |
@@ -305,8 +322,13 @@ Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windo
 | `direct_models.picker.settings_path` | `~/.claude/settings.json` | `models --sync-picker` が更新する設定ファイル |
 | `direct_models.picker.behaves_as` | `claude-sonnet-5` | これらの行に対してClaude Codeが流用する、既知モデルのクライアント側の扱い |
 | `direct_models.picker.extended_context` | `[]` | 1Mトークンのコンテキストを主張させるパターン |
+| `accounts.profiles` | `[]` | 起動ラッパーが選択肢とするClaudeアカウント(`name` / `config_dir` / `projects`)。`claude-spillway account add` で追加できる |
+| `accounts.selection` | `most_remaining` | `most_remaining`(余裕が最も大きいアカウント) / `first`(常に先頭) |
+| `accounts.prefer_margin_pct` | `10.0` | 最良との差がこのポイント以内なら、先に書いたアカウントを選ぶ |
+| `accounts.sticky_minutes` | `300.0` | 選んだアカウントを、同じディレクトリで使い続ける時間(分) |
+| `accounts.consider_fable` | `true` | アカウントの余裕にFableだけの週次枠を含める |
 
-`claude-spillway serve`のCLIオプション(`--host`, `--port`, `--fallback-threshold-pct`, `--recovery-threshold-pct`, `--log-level`)は設定ファイルより優先されます。詳細は`claude-spillway --help` / `claude-spillway serve --help` / `claude-spillway models --help` / `claude-spillway monitor --help`を実行してください。
+`claude-spillway serve`のCLIオプション(`--host`, `--port`, `--fallback-threshold-pct`, `--recovery-threshold-pct`, `--log-level`)は設定ファイルより優先されます。詳細は`claude-spillway --help` / `claude-spillway serve --help` / `claude-spillway models --help` / `claude-spillway monitor --help` / `claude-spillway account --help`を実行してください。
 
 ### 表示言語
 

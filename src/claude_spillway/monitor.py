@@ -42,7 +42,15 @@ def _fmt_time(ts: float | None) -> str:
     # タイムスタンプはUTCのエポック秒で受け取るため、表示は実行環境のローカル時刻に直す。
     if ts is None:
         return "-"
-    return datetime.fromtimestamp(ts, tz=UTC).astimezone().strftime("%H:%M:%S")
+    moment = datetime.fromtimestamp(ts, tz=UTC).astimezone()
+    # 半日以上前の時刻には日付も付ける。再起動後に復元した観測値は前日以前のものかも
+    # しれず、時刻だけでは今日の値に見えてしまうため。
+    # A time more than half a day old gets its date too: a reading restored
+    # after a restart may be from an earlier day, and the time alone would pass
+    # for today's.
+    if time.time() - ts > 12 * 3600:
+        return moment.strftime("%m-%d %H:%M")
+    return moment.strftime("%H:%M:%S")
 
 
 def _fmt_reset(ts: float | None) -> str:
@@ -133,6 +141,17 @@ def _quota_table(anthropic: dict, title: str) -> Table:
         _fmt_reset(anthropic.get("reset_7d")),
         _fmt_time(anthropic.get("observed_at")),
     )
+    if anthropic.get("utilization_7d_fable") is not None:
+        # Fableだけの週次枠。Fableへのリクエストの応答でしか更新されないので、
+        # 観測時刻は他の行と別に、この値自身のものを出す。
+        # The Fable-only weekly allowance. Only responses to Fable requests
+        # refresh it, so its observation time is its own, not the row above's.
+        table.add_row(
+            t("monitor.row.window_7d_fable"),
+            _fmt_pct(_remaining(anthropic.get("utilization_7d_fable"))),
+            _fmt_reset(anthropic.get("reset_7d_fable")),
+            _fmt_time(anthropic.get("observed_at_7d_fable")),
+        )
     if anthropic.get("requests_remaining_ratio") is not None:
         table.add_row(
             t("monitor.row.requests"),

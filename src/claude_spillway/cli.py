@@ -481,6 +481,14 @@ def _run_ollama_login(args: argparse.Namespace) -> None:
     raise SystemExit(code)
 
 
+def _fmt_headroom(ratio: float | None) -> str:
+    """Render a remaining ratio as a percentage, or ``-`` when unknown.
+
+    残量の比率を百分率で表示する。不明なら ``-``。
+    """
+    return "-" if ratio is None else f"{ratio * 100:.0f}%"
+
+
 def _run_account_add(args: argparse.Namespace) -> None:
     """``claude-spillway account add``: create a profile, register it, sign in.
 
@@ -648,14 +656,24 @@ def _run_account(args: argparse.Namespace) -> None:
     # 長いパスは省略せず折り返す / long paths wrap rather than get cut
     table.add_column(t("cli.account.col.config_dir"), overflow="fold")
     table.add_column(t("cli.account.col.organization"))
+    # 窓ごとの残量と、選択に使う総合値(最も逼迫した窓の残量)。
+    # Headroom per window, then the overall figure the choice is made on (the
+    # tightest of them).
+    table.add_column(t("cli.account.col.window_5h"), justify="right")
+    table.add_column(t("cli.account.col.window_7d"), justify="right")
+    table.add_column(t("cli.account.col.fable"), justify="right")
     table.add_column(t("cli.account.col.remaining"), justify="right")
     # 長いパスは省略せず折り返す / long paths wrap rather than get cut
     table.add_column(t("cli.account.col.projects"), overflow="fold")
     for profile in accounts.profiles:
         _, organization_id = profiles.profile_identity(profile)
         account = profiles.match_tracked_account(profile, tracked)
+        reading = (account or {}).get("anthropic") or {}
+        windows = profiles.window_remaining(reading)
         remaining = (
-            profiles.effective_remaining(account.get("anthropic") or {}) if account else None
+            profiles.effective_remaining(reading, include_fable=accounts.consider_fable)
+            if account
+            else None
         )
         chosen = choice.profile is not None and choice.profile.name == profile.name
         table.add_row(
@@ -664,7 +682,14 @@ def _run_account(args: argparse.Namespace) -> None:
             # 組織IDは先頭だけを示す(照合できているかの確認用)。
             # Only the head of the organization ID: enough to see it was found.
             f"{organization_id[:8]}…" if organization_id else f"[red]{t('cli.account.unknown_org')}[/red]",
-            "-" if remaining is None else f"{remaining * 100:.0f}%",
+            _fmt_headroom(windows["5h"]),
+            _fmt_headroom(windows["7d"]),
+            # Fableだけの週次枠。選択に含めない設定のときは薄く表示する。
+            # The Fable-only weekly allowance; dimmed when it is left out of the choice.
+            _fmt_headroom(windows["fable"])
+            if accounts.consider_fable
+            else f"[dim]{_fmt_headroom(windows['fable'])}[/dim]",
+            f"[bold]{_fmt_headroom(remaining)}[/bold]",
             # 設定の projects と、account pin による固定の両方を並べる。どちらも
             # 「このディレクトリはこのアカウント」という紐づけだからである。
             # Both the config's projects and the pins made with account pin:

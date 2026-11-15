@@ -831,3 +831,38 @@ async def test_without_an_api_key_ollama_is_not_configured(settings: Settings) -
     assert data["ollama"]["available"] is False
     assert data["ollama"]["unavailable_reason"] == "not_configured"
     await backends.aclose()
+
+
+async def test_anthropic_only_models_stay_on_anthropic_in_fallback(settings: Settings) -> None:
+    """Anthropicに留める指定のモデルは、フォールバック中でもOllamaへ送らないこと。
+
+    他のモデルは従来どおりOllamaへ流れる。留めたモデルの応答は、Anthropicの
+    残量の観測としても取り込まれる。
+    """
+    settings.routing.anthropic_only_models = ["claude-fable-*"]
+    backends = ProxyBackends(
+        settings,
+        # 残り5%: 最初の応答でフォールバックに入る / 5% left: fallback after the first response
+        anthropic_transport=httpx.MockTransport(_anthropic_messages_handler([0.95])),
+        ollama_transport=httpx.MockTransport(_ollama_messages_handler),
+    )
+    app = create_app(settings, backends=backends)
+    headers = {"x-api-key": "sk-ant-test", "anthropic-version": "2023-06-01"}
+
+    def payload(model: str) -> dict:
+        return {"model": model, "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await client.post("/v1/messages", json=payload("claude-opus-5-5"), headers=headers)
+        assert app.state.tracker.mode is BackendMode.FALLBACK
+
+        fable = await client.post("/v1/messages", json=payload("claude-fable-5-2[1m]"), headers=headers)
+        assert fable.json()["id"] == "msg_test"
+        opus = await client.post("/v1/messages", json=payload("claude-opus-5-5"), headers=headers)
+        assert opus.json()["id"] == "msg_ollama"
+
+    assert backends.ollama_stats.requests_sent == 1
+    assert app.state.tracker.mode is BackendMode.FALLBACK
+    await app.state.recovery_probe.stop()
+    await backends.aclose()

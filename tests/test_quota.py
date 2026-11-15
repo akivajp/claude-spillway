@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx
@@ -891,3 +892,135 @@ def test_payment_required_mark_lapses_on_its_own(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(time, "time", lambda: later)
     assert tracker.ollama_unavailable_reason is None
     assert tracker.observe(_anthropic(0.95, 0.5)) is BackendMode.FALLBACK
+
+
+# ----------------------------------------------------------------------
+# Fableだけの週次枠 / the Fable-only weekly allowance
+# ----------------------------------------------------------------------
+
+
+def _fable_headers(used: str | None) -> httpx.Headers:
+    headers = {
+        "anthropic-ratelimit-unified-5h-utilization": "0.19",
+        "anthropic-ratelimit-unified-7d-utilization": "0.21",
+    }
+    if used is not None:
+        headers["anthropic-ratelimit-unified-7d_oi-utilization"] = used
+        headers["anthropic-ratelimit-unified-7d_oi-reset"] = "1795327200"
+    return httpx.Headers(headers)
+
+
+def test_fable_allowance_is_read_from_the_7d_oi_headers() -> None:
+    """Fableの週次枠を ``7d_oi`` のヘッダーから読むこと。
+
+    実際の応答で確認した形(2026-11-16)。Fableへのリクエストの応答にだけ付く。
+    """
+    snapshot = parse_quota_headers(_fable_headers("0.41"))
+    assert snapshot.utilization_7d_fable == pytest.approx(0.41)
+    assert snapshot.reset_7d_fable == 1795327200
+    assert snapshot.observed_at_7d_fable is not None
+    # 他のモデルの応答には付かない / absent on other models' responses
+    plain = parse_quota_headers(_fable_headers(None))
+    assert plain.utilization_7d_fable is None and plain.observed_at_7d_fable is None
+
+
+def test_fable_allowance_does_not_count_towards_failover() -> None:
+    """Fableの枠が尽きていても、アカウントの残量としては数えないこと。
+
+    止まるのはFableのリクエストだけで、他のモデルは動く。数えると、全リクエストを
+    Ollamaへ流してしまう。
+    """
+    snapshot = parse_quota_headers(_fable_headers("1.0"))
+    assert snapshot.remaining_ratio() == pytest.approx(0.79)
+    tracker = QuotaTracker(fallback_threshold_pct=10.0, recovery_threshold_pct=20.0)
+    assert tracker.observe(snapshot) is BackendMode.ANTHROPIC
+
+
+def test_fable_allowance_survives_readings_that_do_not_mention_it() -> None:
+    """Fableの枠の値が、それを含まない観測で消えないこと。
+
+    リセット時刻を過ぎた値は、もう正しくないので引き継がない。
+    """
+    tracker = QuotaTracker(fallback_threshold_pct=10.0, recovery_threshold_pct=20.0)
+    seen = replace(parse_quota_headers(_fable_headers("0.41")), reset_7d_fable=time.time() + 3600)
+    tracker.observe(seen)
+    tracker.observe(parse_quota_headers(_fable_headers(None)))
+    assert tracker.last_snapshot.utilization_7d_fable == pytest.approx(0.41)
+    assert tracker.last_snapshot.observed_at_7d_fable == seen.observed_at_7d_fable
+
+    # 新しい値が来れば置き換わる / a newer value replaces it
+    tracker.observe(parse_quota_headers(_fable_headers("0.5")))
+    assert tracker.last_snapshot.utilization_7d_fable == pytest.approx(0.5)
+
+    # リセット時刻を過ぎた値は引き継がない / not carried past its reset
+    stale = QuotaTracker(fallback_threshold_pct=10.0, recovery_threshold_pct=20.0)
+    stale.observe(replace(seen, reset_7d_fable=time.time() - 1))
+    stale.observe(parse_quota_headers(_fable_headers(None)))
+    assert stale.last_snapshot.utilization_7d_fable is None
+
+
+def test_fable_allowance_is_read_from_the_usage_payload_when_present() -> None:
+    payload = {
+        "five_hour": {"utilization": 19.0},
+        "seven_day": {"utilization": 21.0},
+        "seven_day_overage_included": {"utilization": 41.0, "resets_at": "2026-11-22T10:00:00Z"},
+    }
+    snapshot = parse_usage_payload(payload)
+    assert snapshot.utilization_7d_fable == pytest.approx(0.41)
+    assert snapshot.reset_7d_fable is not None
+    assert parse_usage_payload({"seven_day": {"utilization": 21.0}}).utilization_7d_fable is None
+
+
+# ----------------------------------------------------------------------
+# most_headroom
+# ----------------------------------------------------------------------
+
+
+def _headroom_tracker() -> QuotaTracker:
+    return QuotaTracker(
+        fallback_threshold_pct=10.0,
+        recovery_threshold_pct=20.0,
+        policy=RoutingPolicy.MOST_HEADROOM,
+        anthropic_priority_weight=1.0,
+    )
+
+
+def test_most_headroom_prefers_the_side_whose_tightest_window_is_roomier() -> None:
+    """双方を最も逼迫した窓で比べ、余裕のある側へ寄せること。
+
+    Anthropicは週次が残り30%(5時間窓は90%)、Ollamaは最小でも80%残っている。
+    """
+    tracker = _headroom_tracker()
+    tracker.observe_ollama(_ollama(session=0.1, weekly=0.2))
+    assert tracker.observe(_anthropic(0.1, 0.7)) is BackendMode.FALLBACK
+    assert tracker.last_reason == "most_headroom"
+    # Anthropicが回復して上回れば戻る / back once Anthropic is ahead again
+    assert tracker.observe(_anthropic(0.0, 0.0)) is BackendMode.ANTHROPIC
+
+
+def test_most_headroom_needs_a_margin_before_switching() -> None:
+    tracker = _headroom_tracker()
+    tracker.observe_ollama(_ollama(session=0.1, weekly=0.2))
+    # Anthropic 75% 対 Ollama 80%: 差5ポイントはマージン(10)未満なので動かない。
+    assert tracker.observe(_anthropic(0.25, 0.1)) is BackendMode.ANTHROPIC
+
+
+def test_most_headroom_uses_the_weekly_window_alone_when_that_is_all_there_is() -> None:
+    """Ollamaの窓が週次しか読めない場合は、それだけで比べること。
+
+    With only a weekly reading for Ollama, that is its tightest window.
+    """
+    tracker = _headroom_tracker()
+    tracker.observe_ollama(_ollama(session=None, weekly=0.2))
+    assert tracker.observe(_anthropic(0.1, 0.7)) is BackendMode.FALLBACK
+
+
+def test_most_headroom_ignores_the_fable_allowance() -> None:
+    """Fableだけの枠が尽きていても、それを理由に他のモデルをOllamaへ流さないこと。
+
+    Ollama cannot stand in for Fable, so the Fable allowance must not move traffic.
+    """
+    tracker = _headroom_tracker()
+    tracker.observe_ollama(_ollama(session=0.1, weekly=0.2))
+    snapshot = replace(_anthropic(0.1, 0.1), utilization_7d_fable=1.0)
+    assert tracker.observe(snapshot) is BackendMode.ANTHROPIC

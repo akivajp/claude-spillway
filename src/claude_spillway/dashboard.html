@@ -309,7 +309,16 @@ function fmtPct(ratio) {
 
 function fmtClock(epochSeconds) {
   if (!epochSeconds) return "–";
-  return new Date(epochSeconds * 1000).toLocaleTimeString();
+  const moment = new Date(epochSeconds * 1000);
+  // 半日以上前の時刻には日付も付ける。再起動後に復元した観測値は前日以前のものかも
+  // しれず、時刻だけでは今日の値に見えてしまうため。
+  // A time more than half a day old gets its date too: a reading restored
+  // after a restart may be from an earlier day, and the time alone would
+  // pass for today's.
+  if (Date.now() / 1000 - epochSeconds > 12 * 3600) {
+    return moment.toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+  return moment.toLocaleTimeString();
 }
 
 /** 残り時間を "1h05m" / "12m" の形にする。過ぎていれば空文字。
@@ -421,6 +430,16 @@ function accountCard(account, multi, marks) {
     metric(L.window_5h, remaining(a.utilization_5h), a.reset_5h, false, marks),
     metric(L.window_7d, remaining(a.utilization_7d), a.reset_7d, false, marks),
   );
+  // Fableだけの週次枠。一度でも観測できていれば出す。フェイルオーバーの判定には
+  // 使われないので、閾値の目盛りは付けない。
+  // The Fable-only weekly allowance, once it has been seen. It plays no part
+  // in failover, so it carries no threshold ticks.
+  const hasFable = a.utilization_7d_fable !== null && a.utilization_7d_fable !== undefined;
+  if (hasFable) {
+    metrics.append(
+      metric(L.window_7d_fable, remaining(a.utilization_7d_fable), a.reset_7d_fable, false, null),
+    );
+  }
 
   const table = document.createElement("table");
   table.className = "kv";
@@ -442,6 +461,11 @@ function accountCard(account, multi, marks) {
     addRow(L.tokens, fmtPct(a.tokens_remaining_ratio));
   }
   addRow(L.observed_at, fmtClock(a.observed_at));
+  // Fableの枠はFableへのリクエストの応答でしか更新されない。他の値より古い
+  // ことがあるので、その値自身の観測時刻を別に出す。
+  // The Fable allowance is refreshed only by responses to Fable requests and
+  // can be older than the rest, so its own observation time is shown.
+  if (hasFable) addRow(L.fable_observed, fmtClock(a.observed_at_7d_fable));
 
   card.append(title, sub, metrics, table);
   return card;

@@ -266,7 +266,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "cli.account.col.name": {"en": "name", "ja": "名前"},
     "cli.account.col.config_dir": {"en": "config dir", "ja": "設定ディレクトリ"},
     "cli.account.col.organization": {"en": "organization", "ja": "組織"},
-    "cli.account.col.remaining": {"en": "remaining", "ja": "残量"},
+    "cli.account.col.remaining": {"en": "overall", "ja": "総合"},
+    "cli.account.col.window_5h": {"en": "5h", "ja": "5時間"},
+    "cli.account.col.window_7d": {"en": "weekly", "ja": "週次"},
+    "cli.account.col.fable": {"en": "Fable", "ja": "Fable"},
     "cli.account.col.projects": {"en": "projects / pins", "ja": "プロジェクト・固定"},
     "cli.account.list.choice": {
         "en": "A session started in {path} would use: {name} ({reason})",
@@ -300,8 +303,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "ja": "このディレクトリでの直近の選択を継続",
     },
     "cli.account.reason.most_remaining": {
-        "en": "the most quota left",
-        "ja": "残量が最も多い",
+        "en": "its tightest window has the most left",
+        "ja": "最も逼迫した窓の残量が最も多い",
     },
     # --- ollama-login -------------------------------------------------------
     # argparse のヘルプ文言は % を %% とエスケープする必要がある(ここでは未使用)。
@@ -606,6 +609,11 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "monitor.col.observed_at": {"en": "observed at", "ja": "観測時刻"},
     "monitor.row.window_5h": {"en": "5h window", "ja": "5時間窓"},
     "monitor.row.window_7d": {"en": "weekly window", "ja": "週次窓"},
+    "monitor.row.window_7d_fable": {"en": "Fable weekly limit", "ja": "Fable週次枠"},
+    "monitor.row.fable_observed": {
+        "en": "Fable limit observed at",
+        "ja": "Fable週次枠の観測時刻",
+    },
     "monitor.row.requests": {
         "en": "requests (API-key billing)",
         "ja": "リクエスト数(APIキー課金時)",

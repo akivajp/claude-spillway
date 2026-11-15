@@ -72,6 +72,15 @@ quota:
   probe_max_tokens: 1
   probe_model: claude-haiku-4-5-20251001
 
+  # Keep each account's last reading on disk and restore it at startup, so the
+  # dashboard and the launcher have numbers right after a restart. Only
+  # identifiers and readings are written, never a credential; windows past
+  # their reset time count as replenished.
+  # 各アカウントの直近の観測値をディスクに残し、起動時に復元する。再起動の直後から、
+  # ダッシュボードと起動ラッパーが数値を持てるようにするため。書き出すのは識別子と
+  # 観測値だけで、認証情報は書かない。リセット時刻を過ぎた窓は回復済みとして数える。
+  # persist_readings: true
+
 routing:
   # How to choose between the backends while neither is critical.
   #   anthropic_first   : stay on Anthropic until it runs low (the default)
@@ -86,7 +95,23 @@ routing:
   #   weekly_balance    : 短い窓が両方とも余裕のある間は、週次窓の残量が多い方を優先
   #   burn_rate_balance : 窓の残り時間に対してどちらが長く捌けるかを比較し、
   #                       リセットまでに使い切りそうな側を避ける安全弁として使う
+  #   most_headroom     : 双方を「最も逼迫した窓」(観測できている窓のうち残量が最小の
+  #                       もの)で比べ、余裕のある側を優先する
+  #                       / compare each side by its tightest window (the least
+  #                       left among the windows there is a reading for) and
+  #                       prefer the roomier side
   policy: anthropic_first
+
+  # Model names (fnmatch globs) that failover never sends to Ollama. Requests
+  # for them keep going to Anthropic even while the account is in fallback; once
+  # the quota is gone the client sees Anthropic's rate-limit error. Use it for
+  # models nothing on Ollama can stand in for.
+  # フェイルオーバーでOllamaへ送らないモデル名(fnmatchのグロブ)。該当するリクエストは、
+  # アカウントがフォールバック中でもAnthropicへ送り続ける。quotaが尽きていれば、
+  # Anthropicのレート制限エラーがそのままクライアントへ返る。Ollama側に代わりに
+  # なるものが無いモデルに使う。
+  # anthropic_only_models:
+  #   - "claude-fable-*"
 
   # Never fail over into an Ollama account that is itself nearly out of quota.
   # Ollama側の残量がこの%を下回ったら、フェイルオーバー先として使わない。
@@ -286,5 +311,13 @@ model_mapping:
 #   # (そのアカウントの残量が少なくなった場合を除く)。エディタの1ウィンドウが
 #   # 起動する複数のプロセスを、同じアカウントに揃えるため。0 なら毎回選び直す。
 #   sticky_minutes: 300
+#   # An account's headroom is its tightest window: the least of what is left
+#   # in the 5-hour window, the weekly window and the Fable-only weekly
+#   # allowance. Set false to leave the Fable allowance out (if you do not use
+#   # Fable, a spent Fable allowance should not steer sessions away).
+#   # アカウントの余裕は、最も逼迫した窓で決まる。5時間窓・週次窓・Fableだけの
+#   # 週次枠の残量のうち最小のものを使う。Fableの枠を外すには false にする
+#   # (Fableを使わない場合、使い切ったFableの枠でアカウントが避けられないように)。
+#   consider_fable: true
 
 log_level: INFO

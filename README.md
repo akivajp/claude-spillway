@@ -72,6 +72,8 @@ Claude Code sessions signed in to different Claude accounts can share one claude
 
 - Accounts are told apart by the identifier Claude Code puts in the request body (`account_uuid` inside `metadata.user_id`) together with the response's `anthropic-organization-id`, so an account stays the same account when its OAuth token is refreshed every few hours. With neither, each credential counts as an account of its own.
 - The dashboard and the TUI show one Anthropic card (table) per account, only when there are two or more. `/_spillway/status` lists every account under `accounts`; the top-level `mode` / `anthropic` are those of the account used most recently.
+- The Fable-only weekly allowance (what Claude Code calls the "Fable limit") is shown per account too. Anthropic reports it only on responses to Fable requests, in the `anthropic-ratelimit-unified-7d_oi-*` headers, so the value is refreshed only when Fable is used (its observation time is shown with it). Running out of it leaves every other model usable, so it plays no part in the failover decision.
+- Each account's last reading (utilization and reset times) is kept in `~/.local/share/claude-spillway/accounts-state.json` and restored at startup, so every account's headroom is shown right after a restart without waiting for traffic. A window whose reset time has passed counts as replenished (100% left). Only identifiers and readings are written; `quota.persist_readings: false` turns it off.
 - Credentials are still only held in memory, never stored. An account that has been idle stops being refreshed once its stashed token expires, and resumes with its next request.
 
 #### Choosing the account a new session starts under
@@ -114,10 +116,11 @@ The account is decided in this order:
 | 1 | The `CLAUDE_SPILLWAY_ACCOUNT=<name>` environment variable | Name the account for one session |
 | 2 | `claude-spillway account pin <name> [--path DIR] [--once]` | Pin a directory and everything below it; `--once` covers the next session only |
 | 3 | `projects` in the config | Tie a project to an account |
-| 4 | The account with the most quota left | When none of the above applies |
+| 4 | The account with the most headroom | When none of the above applies |
 
 - An existing `CLAUDE_CONFIG_DIR` is left as it is.
 - When the chosen profile is signed in, the launcher leaves `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` out of the launch. They outrank a profile's sign-in, so left in place every profile would run as the same account.
+- "Headroom" in step 4 is an account's tightest window: the least of what is left in its 5-hour window, its weekly window and its Fable-only weekly allowance, since an account can only be used until the first of them runs out. Windows the proxy has no reading for are left out. Set `consider_fable: false` to leave the Fable allowance out if you do not use Fable.
 - In step 4 an earlier profile is still chosen while it is within `prefer_margin_pct` (10 points by default) of the best one, and an account the proxy has not seen yet counts as full.
 - An account chosen by quota is kept for that directory for `sticky_minutes` (300 by default), so the several processes an editor window starts all land on one account. It is re-chosen early if that account runs low.
 - `claude-spillway account list` shows each account's headroom and the account the current directory would get. Decisions are logged to `~/.local/share/claude-spillway/launch.log`.
@@ -173,6 +176,16 @@ rather than an error.
 
 Without a cookie, Ollama's quota stays unknown and routing behaves as if Ollama
 had headroom (the `ollama_min_remaining_pct` guard cannot engage).
+
+### Models that never go to Ollama
+
+A model nothing on Ollama can stand in for can be kept out of failover by listing a name pattern under `routing.anthropic_only_models`. Requests for it keep going to Anthropic even while the account is in fallback; once the quota is gone, Anthropic's rate-limit error comes back as is.
+
+```yaml
+routing:
+  anthropic_only_models:
+    - "claude-fable-*"
+```
 
 ### When Ollama Cloud cannot be used
 
@@ -230,6 +243,13 @@ neither is critical:
   already paying for; at parity it wins, and it needs to be ~9% worse before
   traffic moves to Ollama. Use it as a safety valve when one side is burning
   quota faster than its reset will allow.
+- `most_headroom` — compare each side by its tightest window and prefer the
+  roomier one. A backend can only be used until the first of its windows runs
+  out, so the least left among the windows there is a reading for counts as
+  that side's headroom (Anthropic: the 5-hour and weekly windows; Ollama: the
+  session and weekly windows, or the weekly alone when that is all there is).
+  `anthropic_priority_weight` and `balance_margin_pct` apply as they do to the
+  other policies. The Fable-only weekly allowance is not part of the comparison
 
 Two guards apply under every policy:
 
@@ -426,7 +446,9 @@ If neither exists, claude-spillway starts on its built-in defaults. Key fields:
 | `quota.recovery_threshold_pct` | `20.0` | Remaining % above which we switch back |
 | `quota.probe_interval_seconds` | `60.0` | How often the background probe refreshes the quota reading |
 | `quota.use_usage_endpoint` | `true` | Read quota from the OAuth usage endpoint (consumes no quota) |
-| `routing.policy` | `anthropic_first` | `anthropic_first`, `weekly_balance` or `burn_rate_balance` |
+| `quota.persist_readings` | `true` | Keep each account's last reading on disk and restore it at startup |
+| `routing.policy` | `anthropic_first` | `anthropic_first`, `weekly_balance`, `burn_rate_balance` or `most_headroom` |
+| `routing.anthropic_only_models` | `[]` | Model name patterns failover never sends to Ollama (e.g. `claude-fable-*`) |
 | `routing.anthropic_priority_weight` | `1.1` | burn_rate_balance: how much to favour Anthropic |
 | `routing.ollama_min_remaining_pct` | `5.0` | Never fail over once Ollama is this low |
 | `routing.ollama_failure_threshold` | `5` | Consecutive Ollama failures that send traffic back |
@@ -438,6 +460,11 @@ If neither exists, claude-spillway starts on its built-in defaults. Key fields:
 | `direct_models.picker.settings_path` | `~/.claude/settings.json` | Settings file `models --sync-picker` updates |
 | `direct_models.picker.behaves_as` | `claude-sonnet-5` | Known model whose client-side handling Claude Code applies to these rows |
 | `direct_models.picker.extended_context` | `[]` | Patterns whose rows claim a 1M-token context |
+| `accounts.profiles` | `[]` | The Claude accounts the launcher chooses between (`name` / `config_dir` / `projects`); `claude-spillway account add` adds one |
+| `accounts.selection` | `most_remaining` | `most_remaining` (the account with the most headroom) or `first` (always the first) |
+| `accounts.prefer_margin_pct` | `10.0` | An earlier account is chosen while within this many points of the best |
+| `accounts.sticky_minutes` | `300.0` | How long a directory keeps the account chosen for it, in minutes |
+| `accounts.consider_fable` | `true` | Count the Fable-only weekly allowance in an account's headroom |
 
 CLI flags on `claude-spillway serve` (`--host`, `--port`,
 `--fallback-threshold-pct`, `--recovery-threshold-pct`, `--log-level`)

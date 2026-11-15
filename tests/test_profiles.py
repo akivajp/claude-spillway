@@ -36,9 +36,7 @@ def _accounts(tmp_path: Path, **overrides: object) -> AccountsConfig:
     """
     return AccountsConfig(
         profiles=[
-            AccountProfile(
-                name="personal", config_dir=str(tmp_path / "personal"), organization_id="org-p"
-            ),
+            AccountProfile(name="personal", config_dir=str(tmp_path / "personal"), organization_id="org-p"),
             AccountProfile(
                 name="team",
                 config_dir=str(tmp_path / "team"),
@@ -305,9 +303,7 @@ def test_launcher_runs_the_command_with_the_chosen_config_dir(
     assert "account=team reason=env" in log
 
 
-def test_launcher_changes_nothing_without_accounts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_launcher_changes_nothing_without_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``accounts`` が未設定なら、環境を変えずにそのまま起動すること。
 
     Without an accounts section the launcher is a plain pass-through.
@@ -479,9 +475,7 @@ def test_sharing_links_only_what_is_missing(tmp_path: Path) -> None:
     assert not (profile / ".credentials.json").exists()
 
 
-def test_account_add_creates_registers_and_shares(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_account_add_creates_registers_and_shares(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """``account add`` が、プロファイル作成・共有・設定への登録を一度に行うこと。
 
     初回は、いま使っているアカウントも先頭に登録される。元の設定は控えが残る。
@@ -496,7 +490,9 @@ def test_account_add_creates_registers_and_shares(
     config = tmp_path / "config.yaml"
     config.write_text(_COMMENTED_CONFIG)
 
-    monkeypatch.setattr(sys, "argv", ["claude-spillway", "account", "add", "team", "-c", str(config), "--no-login"])
+    monkeypatch.setattr(
+        sys, "argv", ["claude-spillway", "account", "add", "team", "-c", str(config), "--no-login"]
+    )
     cli.main()
 
     profile_dir = home / ".claude-profiles" / "team"
@@ -511,7 +507,9 @@ def test_account_add_creates_registers_and_shares(
 
     # 同じ名前の2回目は断り、設定を変えない / a second add of the same name is refused
     before = config.read_text()
-    monkeypatch.setattr(sys, "argv", ["claude-spillway", "account", "append", "team", "-c", str(config), "--no-login"])
+    monkeypatch.setattr(
+        sys, "argv", ["claude-spillway", "account", "append", "team", "-c", str(config), "--no-login"]
+    )
     with pytest.raises(SystemExit):
         cli.main()
     assert config.read_text() == before
@@ -541,9 +539,7 @@ def test_environment_credentials_give_way_to_a_signed_in_profile(tmp_path: Path)
     env = {"CLAUDE_CODE_OAUTH_TOKEN": "personal-long-lived", "PATH": "/bin"}
 
     # team はサインイン済み: 環境変数のトークンを外す / signed in: the token is dropped
-    launch_env, choice = profiles.prepare_environment(
-        settings, tmp_path, {**env, ACCOUNT_ENV_VAR: "team"}
-    )
+    launch_env, choice = profiles.prepare_environment(settings, tmp_path, {**env, ACCOUNT_ENV_VAR: "team"})
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in launch_env
     assert choice.dropped_env == ("CLAUDE_CODE_OAUTH_TOKEN",)
     assert launch_env["PATH"] == "/bin"
@@ -597,9 +593,57 @@ def test_launches_in_one_directory_land_on_one_account(
     settings.accounts = _accounts(tmp_path)
     readings = iter([_status(0.9, 0.2), _status(0.1, 0.6)])
     monkeypatch.setattr(profiles, "fetch_status", lambda _settings: next(readings))
-    monkeypatch.setattr(profiles, "effective_remaining", lambda anthropic, now=None: 1 - anthropic["utilization_5h"])
+    monkeypatch.setattr(
+        profiles, "effective_remaining", lambda anthropic, now=None, **_: 1 - anthropic["utilization_5h"]
+    )
 
     _, first = profiles.prepare_environment(settings, tmp_path, {})
     _, second = profiles.prepare_environment(settings, tmp_path, {})
     assert (first.profile.name, first.reason) == ("team", "most_remaining")
     assert (second.profile.name, second.reason) == ("team", "sticky")
+
+
+def test_headroom_is_the_tightest_window_including_fable() -> None:
+    """アカウントの余裕が、5時間窓・週次窓・Fable枠のうち最も逼迫したもので決まること。
+
+    観測値の無い窓は計算から外し、リセット時刻を過ぎた窓は満タンとして数える。
+    """
+    reading = {
+        "utilization_5h": 0.2,
+        "reset_5h": _NOW + 60,
+        "utilization_7d": 0.22,
+        "reset_7d": _NOW + 60,
+        "utilization_7d_fable": 0.42,
+        "reset_7d_fable": _NOW + 60,
+    }
+    assert profiles.window_remaining(reading, _NOW) == {
+        "5h": pytest.approx(0.8),
+        "7d": pytest.approx(0.78),
+        "fable": pytest.approx(0.58),
+    }
+    assert effective_remaining(reading, _NOW) == pytest.approx(0.58)
+    assert effective_remaining(reading, _NOW, include_fable=False) == pytest.approx(0.78)
+    # Fableの枠を観測していないアカウントは、残りの窓だけで決まる。
+    # Without a Fable reading, the other windows decide.
+    unseen = {k: v for k, v in reading.items() if "fable" not in k}
+    assert effective_remaining(unseen, _NOW) == pytest.approx(0.78)
+    # リセット済みのFableの枠は満タン / a Fable allowance past its reset is full
+    assert effective_remaining({**reading, "reset_7d_fable": _NOW - 1}, _NOW) == pytest.approx(0.78)
+
+
+def test_the_fable_allowance_can_decide_between_accounts(tmp_path: Path) -> None:
+    """Fableの枠が逼迫しているアカウントより、余裕のあるアカウントを選ぶこと。
+
+    5時間窓と週次窓は personal のほうが多いが、Fableの枠が残り5%しかない。
+    consider_fable を切れば、Fableの枠を見ずに personal を選ぶ。
+    """
+    status = _status(0.1, 0.4)
+    status["accounts"][0]["anthropic"].update(utilization_7d_fable=0.95, reset_7d_fable=_NOW + 3600)
+    status["accounts"][1]["anthropic"].update(utilization_7d_fable=0.3, reset_7d_fable=_NOW + 3600)
+
+    choice = choose_account(_accounts(tmp_path), tmp_path, {}, status, {}, _NOW)
+    assert choice.profile is not None and choice.profile.name == "team"
+    assert choice.remaining == {"personal": pytest.approx(0.05), "team": pytest.approx(0.6)}
+
+    without = choose_account(_accounts(tmp_path, consider_fable=False), tmp_path, {}, status, {}, _NOW)
+    assert without.profile is not None and without.profile.name == "personal"

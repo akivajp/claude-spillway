@@ -224,29 +224,68 @@ def profile_names_by_account(
 # ----------------------------------------------------------------------
 
 
-def effective_remaining(anthropic: Mapping[str, Any], now: float | None = None) -> float | None:
-    """How much of an account's quota is left right now, or ``None`` if unknown.
+#: The windows an account's headroom is made of, as ``(name, utilization key,
+#: reset key)`` in the status payload.
+#: アカウントの余裕を構成する窓。ステータス上の ``(名前, 使用率のキー, リセット時刻のキー)``。
+_WINDOWS = (
+    ("5h", "utilization_5h", "reset_5h"),
+    ("7d", "utilization_7d", "reset_7d"),
+    ("fable", "utilization_7d_fable", "reset_7d_fable"),
+)
 
-    A reading can be old - an account nobody is using stops being refreshed
-    once its stashed token expires. A window whose reset time has passed since
-    then is full again whatever the stale number says, so it counts as full.
 
-    アカウントのquotaが今どれだけ残っているかを返す。不明なら ``None``。
-    観測値は古いことがある(使われていないアカウントは、控えたトークンが失効すると
-    更新が止まる)。その後にリセット時刻を過ぎた窓は、古い数値が何であれ満タンに
-    戻っているので、満タンとして数える。
+def window_remaining(
+    anthropic: Mapping[str, Any], now: float | None = None
+) -> dict[str, float | None]:
+    """How much of each window is left right now: ``{"5h", "7d", "fable"}``.
+
+    ``None`` marks a window the proxy has no reading for. A reading can be old
+    - an account nobody is using stops being refreshed once its stashed token
+    expires, and the Fable allowance is only refreshed by Fable requests. A
+    window whose reset time has passed since then is full again whatever the
+    stale number says, so it counts as full.
+
+    各窓が今どれだけ残っているかを ``{"5h", "7d", "fable"}`` で返す。
+    プロキシが観測値を持たない窓は ``None``。観測値は古いことがある(使われていない
+    アカウントは、控えたトークンが失効すると更新が止まる。Fableの枠はFableへの
+    リクエストでしか更新されない)。その後にリセット時刻を過ぎた窓は、古い数値が
+    何であれ満タンに戻っているので、満タンとして数える。
     """
     now = time.time() if now is None else now
-    windows: list[float] = []
-    for used_key, reset_key in (("utilization_5h", "reset_5h"), ("utilization_7d", "reset_7d")):
+    result: dict[str, float | None] = {}
+    for name, used_key, reset_key in _WINDOWS:
         used = anthropic.get(used_key)
         if not isinstance(used, (int, float)):
+            result[name] = None
             continue
         reset = anthropic.get(reset_key)
         if isinstance(reset, (int, float)) and reset <= now:
-            windows.append(1.0)
+            result[name] = 1.0
         else:
-            windows.append(max(0.0, min(1.0, 1.0 - float(used))))
+            result[name] = max(0.0, min(1.0, 1.0 - float(used)))
+    return result
+
+
+def effective_remaining(
+    anthropic: Mapping[str, Any], now: float | None = None, *, include_fable: bool = True
+) -> float | None:
+    """An account's headroom right now: its tightest window, or ``None`` if unknown.
+
+    An account can only be used as far as whichever window runs out first, so
+    the smallest of the 5-hour, weekly and (unless ``include_fable`` is false)
+    Fable-only headroom is what it has to offer. Windows without a reading are
+    left out rather than guessed at.
+
+    アカウントの今の余裕を返す。最も逼迫した窓の残量であり、不明なら ``None``。
+    アカウントは、最初に尽きる窓までしか使えない。そのため、5時間枠・週次枠・
+    (``include_fable`` が偽でなければ)Fableの枠の残量のうち最小のものが、その
+    アカウントの余裕である。観測値の無い窓は、推測せず計算から外す。
+    """
+    windows = [
+        value
+        for name, value in window_remaining(anthropic, now).items()
+        if value is not None and (include_fable or name != "fable")
+    ]
     if windows:
         return min(windows)
     fallback = anthropic.get("remaining_ratio")
@@ -656,8 +695,9 @@ def choose_account(
 
     In order: the :data:`ACCOUNT_ENV_VAR` environment variable, an explicit
     ``CLAUDE_CONFIG_DIR`` (respected as is), a pin on the directory, a
-    ``projects`` entry in the config, and only then quota - the account with
-    the most left, an earlier profile winning while it is within
+    ``projects`` entry in the config, and only then quota - the account whose
+    tightest window (see :func:`effective_remaining`) has the most left, an
+    earlier profile winning while it is within
     ``prefer_margin_pct`` of the best. ``status`` is the proxy's status
     payload, or ``None`` when it could not be read. ``recent`` holds the
     earlier quota-based choices per directory: one still within
@@ -704,7 +744,11 @@ def choose_account(
     for profile in accounts.profiles:
         account = match_tracked_account(profile, tracked)
         remaining[profile.name] = (
-            effective_remaining(account.get("anthropic") or {}, now) if account else None
+            effective_remaining(
+                account.get("anthropic") or {}, now, include_fable=accounts.consider_fable
+            )
+            if account
+            else None
         )
     margin = accounts.prefer_margin_pct / 100.0
     # このディレクトリに対する直近の選択が期限内なら、それを使い続ける。

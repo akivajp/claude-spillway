@@ -5,6 +5,7 @@ Claude Codeから見て ``ANTHROPIC_BASE_URL`` の向き先となるFastAPIア�
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import time
@@ -15,7 +16,14 @@ from importlib import resources
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from .accounts import ORGANIZATION_HEADER, Account, AccountRegistry, parse_account_uuid
+from .accounts import (
+    ORGANIZATION_HEADER,
+    Account,
+    AccountRegistry,
+    load_state,
+    parse_account_uuid,
+    save_state,
+)
 from .backends import ProxyBackends, to_streaming_response
 from .config import Settings
 from .i18n import get_language, negotiate_language, set_language, supported_languages, t
@@ -51,6 +59,12 @@ _FAILOVER_PATH = "v1/messages"
 _COUNT_TOKENS_PATH = "v1/messages/count_tokens"
 
 _STARTED_AT = time.time()
+
+#: Least time between two saves of the accounts' readings while requests flow.
+#: The file is also written on shutdown, so this only bounds what a crash loses.
+#: リクエストが流れている間、アカウントの観測値を保存する最短の間隔(秒)。
+#: 終了時にも書き出すので、これは異常終了で失われる範囲を抑えるためのもの。
+_STATE_SAVE_INTERVAL_SECONDS = 30.0
 
 #: How long the profile names matched to tracked accounts are reused.
 #: 追跡中のアカウントに対応付けたプロファイル名を使い回す時間(秒)。
@@ -91,6 +105,8 @@ _DASHBOARD_LABELS: dict[str, str] = {
     "reset_in": "monitor.reset.in",
     "window_5h": "monitor.row.window_5h",
     "window_7d": "monitor.row.window_7d",
+    "window_7d_fable": "monitor.row.window_7d_fable",
+    "fable_observed": "monitor.row.fable_observed",
     "session_window": "monitor.row.session_window",
     "weekly_window": "monitor.row.weekly_window",
     "requests": "monitor.row.requests",
@@ -231,6 +247,15 @@ def _anthropic_status(tracker: QuotaTracker) -> dict[str, object]:
         "reset_5h": snapshot.reset_5h if snapshot else None,
         "reset_7d": snapshot.reset_7d if snapshot else None,
         "source": snapshot.source if snapshot else None,
+        # Fableだけの週次枠。Fableへのリクエストの応答でしか更新されないため、
+        # その値がいつのものかも併せて返す。一度も観測していなければ None。
+        # フェイルオーバーの判定(remaining_ratio)には含まれない。
+        # The Fable-only weekly allowance. It is refreshed only by responses to
+        # Fable requests, so its own observation time comes with it; None until
+        # one has been seen. Not part of the failover decision (remaining_ratio).
+        "utilization_7d_fable": snapshot.utilization_7d_fable if snapshot else None,
+        "reset_7d_fable": snapshot.reset_7d_fable if snapshot else None,
+        "observed_at_7d_fable": snapshot.observed_at_7d_fable if snapshot else None,
     }
 
 
@@ -296,6 +321,26 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         )
 
     accounts = AccountRegistry(_make_tracker)
+    if settings.quota.persist_readings:
+        # 前回までの観測値を復元する。再起動の直後から、リクエストを待たずに
+        # 各アカウントの残量を表示・参照できるようにするため。
+        # Bring back the readings from the last run, so each account's headroom
+        # can be shown and consulted straight after a restart.
+        restored = accounts.restore_state(load_state())
+        if restored:
+            logger.info("restored the last quota readings of %d account(s)", restored)
+    state_saved_at = 0.0
+
+    def _save_readings(*, force: bool = False) -> None:
+        nonlocal state_saved_at
+        if not settings.quota.persist_readings:
+            return
+        now = time.time()
+        if not force and now - state_saved_at < _STATE_SAVE_INTERVAL_SECONDS:
+            return
+        state_saved_at = now
+        save_state(accounts.export_state())
+
     if not settings.ollama.api_key:
         # APIキーが無ければOllamaへは送れない。フェイルオーバー先が無いものとして
         # 扱い、監視画面にもOllama側を出さない。
@@ -324,6 +369,9 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         # 終了時にバックグラウンドプローブとHTTPクライアントを片付ける。
         await recovery_probe.stop()
         await backends.aclose()
+        # 最後の観測値を残して終わる(次回の起動で復元する)。
+        # Leave the last readings behind for the next start to restore.
+        _save_readings(force=True)
 
     app = FastAPI(title="claude-spillway", lifespan=_lifespan)
     app.state.backends = backends
@@ -366,6 +414,12 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         # The top-level mode / reason / anthropic describe the account that most
         # recently sent a request - exactly what they always were while there
         # is a single account. Every account is listed under ``accounts``.
+        # リセット時刻を過ぎた窓は回復済みとして表示する(誰も更新していない
+        # アカウントの古い数値を、そのまま見せないため)。
+        # Windows past their reset are shown as replenished, rather than
+        # showing stale numbers for an account nobody has refreshed.
+        for account in accounts.accounts:
+            account.tracker.roll_over()
         current = accounts.current
         tracker = current.tracker
         ollama_snapshot = accounts.ollama_snapshot
@@ -531,6 +585,14 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
             create=is_failover_target,
         )
         tracker = account.tracker if account is not None else None
+        if tracker is not None:
+            # 経路を決める前に、リセット済みの窓を回復扱いにする。更新されないまま
+            # フォールバックに残っていたアカウントが、quotaの戻った後もOllamaへ
+            # 送り続けないようにするため。
+            # Before routing, count windows past their reset as replenished, so
+            # an account left in fallback with nothing refreshing it does not
+            # keep sending to Ollama after its quota came back.
+            tracker.roll_over()
 
         # 直結判定はquotaより先に行う。Ollamaにしか存在しないモデル名は、
         # Anthropicへ中継しても404にしかならず、quotaの残量とは無関係だからである。
@@ -578,8 +640,27 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
             )
             return to_streaming_response(response)
 
+        # Ollama側に代わりになるものが無いモデル(設定で指定。例: Fable)は、
+        # フォールバック中でもAnthropicへ送り続ける。quotaが尽きていればAnthropicの
+        # レート制限エラーがそのまま返るが、質の違うモデルに黙って差し替えるよりよい。
+        # その応答はAnthropicの残量の観測にもなるので、回復の検知にも役立つ。
+        # Models nothing on Ollama can stand in for (named in the config - Fable,
+        # say) keep going to Anthropic even in fallback. With the quota gone
+        # Anthropic's rate-limit error comes back as is, which beats silently
+        # swapping in a model of a different calibre; and that response is a
+        # reading of Anthropic's headroom too, so it helps notice recovery.
+        stays_on_anthropic = (
+            is_failover_target
+            and requested_model is not None
+            and any(
+                fnmatch.fnmatchcase(requested_model, pattern)
+                for pattern in settings.routing.anthropic_only_models
+            )
+        )
+
         if (
             is_failover_target
+            and not stays_on_anthropic
             and account is not None
             and tracker is not None
             and tracker.mode is BackendMode.FALLBACK
@@ -629,9 +710,11 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
             )
 
         # ここに来るのは、フェイルオーバー対象外のリクエスト、Anthropicモードの
-        # リクエスト、またはOllamaが402を返して送り直すリクエストのいずれか。
+        # リクエスト、Anthropicに留める指定のモデルへのリクエスト、または
+        # Ollamaが402を返して送り直すリクエストのいずれか。
         # Reached by requests that are not failover targets, by those arriving
-        # in ANTHROPIC mode, and by those Ollama just answered with a 402.
+        # in ANTHROPIC mode, by those for a model that stays on Anthropic, and
+        # by those Ollama just answered with a 402.
         response, snapshot = await backends.forward_to_anthropic(request, body)
         if response.status_code in (401, 403):
             # 認証に失敗した応答は、quotaについて何も語らない。観測値として取り込むと、
@@ -689,6 +772,7 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
                         new_mode.value,
                     )
                     recovery_probe.start()
+            _save_readings()
         return to_streaming_response(response)
 
     return app

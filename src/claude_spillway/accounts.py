@@ -20,14 +20,32 @@ Claudeアカウントを見分け、アカウントごとにquotaトラッカー
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import logging
+import os
 import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
-from .quota import BackendMode, OllamaSnapshot, QuotaTracker
+from .login import user_data_dir
+from .quota import BackendMode, OllamaSnapshot, QuotaSnapshot, QuotaTracker
+
+logger = logging.getLogger("claude_spillway.accounts")
+
+#: File the accounts' last readings are kept in between runs.
+#: 各アカウントの直近の観測値を、実行をまたいで残しておくファイル。
+STATE_FILE_NAME = "accounts-state.json"
+
+#: Readings older than this are not restored: by then every window has reset
+#: several times over, and an account unused that long is better forgotten.
+#: これより古い観測値は復元しない。その頃にはどの窓も何度もリセットされており、
+#: それだけ使われていないアカウントは忘れてよい。
+_STATE_MAX_AGE_SECONDS = 30 * 24 * 3600.0
 
 #: Headers that carry the Anthropic credential, in the order they are looked at.
 #: Anthropicの認証情報を運ぶヘッダー(参照する順)。
@@ -69,6 +87,80 @@ def credential_fingerprint(headers: Mapping[str, str]) -> str | None:
         if value:
             return hashlib.sha256(value.encode("utf-8")).hexdigest()
     return None
+
+
+def state_path() -> Path:
+    """Where the accounts' last readings are kept.
+
+    各アカウントの直近の観測値の保存先。
+    """
+    return user_data_dir() / STATE_FILE_NAME
+
+
+def load_state(path: Path | None = None) -> dict[str, Any]:
+    """Read the saved state, or an empty one if there is none or it is unreadable.
+
+    保存された状態を読む。無い場合や読めない場合は空の状態を返す。
+    """
+    try:
+        data = json.loads((path or state_path()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_state(state: Mapping[str, Any], path: Path | None = None) -> None:
+    """Write the state, replacing the file in one step. Failures are logged, not raised.
+
+    Losing this file costs nothing but the numbers shown right after a restart,
+    so it must never get in the way of relaying a request.
+
+    状態を書き込む(ファイルは一度に置き換える)。失敗は例外にせずログに残す。
+    このファイルを失っても、再起動直後に表示する数値が無くなるだけである。
+    リクエストの中継を妨げてはならない。
+    """
+    target = path or state_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(target.suffix + ".tmp")
+        temporary.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(temporary, target)
+    except OSError as exc:
+        logger.debug("could not save account readings to %s: %s", target, exc)
+
+
+def _optional_text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _snapshot_from_state(raw: Any) -> QuotaSnapshot | None:
+    """Rebuild a reading from its saved form, or ``None`` if it is not usable.
+
+    Unknown keys are ignored and missing ones take their defaults, so a file
+    written by another version still loads.
+
+    保存された形から観測値を作り直す。使えない場合は ``None``。
+    未知のキーは無視し、欠けているキーは既定値にするので、別のバージョンが書いた
+    ファイルも読める。
+    """
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("observed_at"), (int, float)):
+        return None
+    values: dict[str, Any] = {}
+    for item in dataclasses.fields(QuotaSnapshot):
+        value = raw.get(item.name)
+        if item.name == "source":
+            if isinstance(value, str):
+                values[item.name] = value
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            values[item.name] = float(value)
+        elif item.default is dataclasses.MISSING:
+            # 既定値の無い欄(使用率など)は、欠けていれば None にする。
+            # Fields without a default (the utilizations, ...) become None when absent.
+            values[item.name] = None
+    try:
+        return QuotaSnapshot(**values)
+    except TypeError:
+        return None
 
 
 def parse_account_uuid(body: bytes) -> str | None:
@@ -148,7 +240,14 @@ class Account:
 
         このアカウントに帰属するリクエストを、既に1件でも見たかどうか。
         """
-        return self.credential is not None or self.account_uuid is not None
+        # 組織だけが分かっている場合もある(再起動後に観測値を復元したアカウント)。
+        # An account can be known by its organization alone: one whose reading
+        # was restored after a restart.
+        return (
+            self.credential is not None
+            or self.account_uuid is not None
+            or self.organization_id is not None
+        )
 
     @property
     def id(self) -> str:
@@ -205,6 +304,80 @@ class AccountRegistry:
         # 認証情報の指紋 → アカウント。挿入順を保つので、古いものから捨てられる。
         # Credential fingerprint -> account. Insertion-ordered, so the oldest go first.
         self._by_credential: dict[str, Account] = {}
+
+    # ------------------------------------------------------------------
+    # 保存と復元 / saving and restoring
+    # ------------------------------------------------------------------
+
+    def export_state(self) -> dict[str, Any]:
+        """Describe the accounts and their last readings for saving to disk.
+
+        Identifiers and readings only. No credential, and nothing derived from
+        one, is included.
+
+        ディスクへ保存するための、アカウントと直近の観測値の記述を返す。
+        含めるのは識別子と観測値だけで、認証情報も、認証情報から作ったものも含めない。
+        """
+        entries = []
+        for account in self._accounts:
+            snapshot = account.tracker.last_snapshot
+            # 識別子が無いアカウントは、次回どの通信のものか照合できないので残さない。
+            # Without an identifier there is nothing to match it by next time.
+            if snapshot is None or not (account.account_uuid or account.organization_id):
+                continue
+            entries.append(
+                {
+                    "account_uuid": account.account_uuid,
+                    "organization_id": account.organization_id,
+                    "last_request_at": account.last_request_at,
+                    "snapshot": dataclasses.asdict(snapshot),
+                }
+            )
+        return {"version": 1, "accounts": entries}
+
+    def restore_state(self, state: Mapping[str, Any], now: float | None = None) -> int:
+        """Bring back the accounts saved by :meth:`export_state`. Returns how many.
+
+        Meant to be called once, before any request. Windows whose reset time
+        has passed while the proxy was down count as replenished. A restored
+        account holds no credential: it is matched to live traffic again by its
+        account UUID, or by the organization the first response names.
+
+        :meth:`export_state` で保存したアカウントを復元する。復元した数を返す。
+        リクエストを受ける前に一度だけ呼ぶ想定。プロキシが止まっている間にリセット
+        時刻を過ぎた窓は、回復済みとして数える。復元したアカウントは認証情報を
+        持たない。実際の通信とは、アカウントUUID、または最初の応答が名指しする
+        組織によって、改めて対応付けられる。
+        """
+        now = time.time() if now is None else now
+        restored: list[Account] = []
+        entries = state.get("accounts") if isinstance(state, Mapping) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, Mapping):
+                continue
+            snapshot = _snapshot_from_state(entry.get("snapshot"))
+            account_uuid = _optional_text(entry.get("account_uuid"))
+            organization_id = _optional_text(entry.get("organization_id"))
+            if snapshot is None or not (account_uuid or organization_id):
+                continue
+            if now - snapshot.observed_at > _STATE_MAX_AGE_SECONDS:
+                continue
+            last_request_at = entry.get("last_request_at")
+            account = Account(
+                tracker=self._tracker_factory(),
+                account_uuid=account_uuid,
+                organization_id=organization_id,
+                last_request_at=(
+                    float(last_request_at) if isinstance(last_request_at, (int, float)) else None
+                ),
+            )
+            account.tracker.observe(snapshot.rolled_over(now))
+            restored.append(account)
+        if restored:
+            # 起動時からある帰属先の無いアカウントと入れ替える。
+            # They take the place of the unattributed account from startup.
+            self._accounts = restored[: self._max_accounts]
+        return len(restored)
 
     # ------------------------------------------------------------------
     # 参照 / lookups

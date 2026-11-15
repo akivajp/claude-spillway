@@ -252,6 +252,16 @@ class QuotaConfig(BaseModel):
     #: サブスクリプション(OAuth)認証時のみ有効で、APIキー課金の場合は中継した
     #: レスポンスのヘッダーにフォールバックする。呼びたくない場合はfalseにする。
     use_usage_endpoint: bool = True
+    #: Keep each account's last reading (utilization, reset times) on disk and
+    #: restore it at startup, so the monitoring views and the launcher have
+    #: numbers straight after a restart instead of waiting for every account to
+    #: send a request. Only identifiers and readings are written - never a
+    #: credential. Windows whose reset time has passed count as replenished.
+    #: 各アカウントの直近の観測値(使用率・リセット時刻)をディスクに残し、起動時に
+    #: 復元する。再起動の直後から、監視画面と起動ラッパーが数値を持てるようにする
+    #: ため(全アカウントのリクエストを待たずに済む)。書き出すのは識別子と観測値
+    #: だけで、認証情報は書かない。リセット時刻を過ぎた窓は回復済みとして数える。
+    persist_readings: bool = True
 
 
 class RoutingConfig(BaseModel):
@@ -266,7 +276,22 @@ class RoutingConfig(BaseModel):
     #: anthropic_first = Anthropicが逼迫するまで使い続ける(従来の挙動)。
     #: weekly_balance = 短い窓が両方とも余裕のある間は、週次窓の残量が多い方を
     #: 優先して負荷を分散する。
+    #: most_headroom = compare each side by its tightest window (the least left
+    #: among the windows there is a reading for) and prefer the roomier side.
+    #: most_headroom = 双方を「最も逼迫した窓」(観測できている窓のうち残量が
+    #: 最小のもの)で比べ、余裕のある側を優先する。
     policy: str = "anthropic_first"
+    #: Model names (fnmatch globs) that are never sent to Ollama by failover:
+    #: requests for them keep going to Anthropic even while the account is in
+    #: fallback, and Anthropic's own answer - a rate-limit error once the quota
+    #: is gone - is what the client sees. For models nothing on Ollama can
+    #: stand in for, e.g. ``claude-fable-*``. Empty by default.
+    #: フェイルオーバーでOllamaへ送らないモデル名(fnmatchのグロブ)。該当する
+    #: リクエストは、アカウントがフォールバック中でもAnthropicへ送り続け、
+    #: Anthropic自身の応答(quotaが尽きていればレート制限のエラー)をそのまま
+    #: クライアントへ返す。Ollama側に代わりになるものが無いモデル向け
+    #: (例: ``claude-fable-*``)。既定は空。
+    anthropic_only_models: list[str] = Field(default_factory=list)
     #: Never fail over to Ollama once its own quota drops below this %%.
     #: Ollama側の残量がこの%%を下回ったら、フェイルオーバー先として使わない。
     ollama_min_remaining_pct: float = 5.0
@@ -533,6 +558,16 @@ class AccountsConfig(BaseModel):
     #: またがりうる。そのアカウントの残量が少なくなれば(prefer_margin_pct 未満)、
     #: 期限前でも選び直す。0 なら毎回選び直す。
     sticky_minutes: float = 300.0
+    #: With most_remaining, count the Fable-only weekly allowance as one of an
+    #: account's windows: an account is as roomy as its tightest window, and
+    #: for someone working mostly in Fable that is often the Fable allowance.
+    #: Set false when Fable is not what you use, so a spent Fable allowance
+    #: does not steer sessions away from an account that is otherwise fine.
+    #: most_remaining のとき、Fableだけの週次枠もアカウントの窓の1つとして数える。
+    #: アカウントの余裕は最も逼迫した窓で決まり、主にFableを使う場合はそれが
+    #: Fableの枠であることが多い。Fableを使わないなら false にする。使い切った
+    #: Fableの枠のせいで、他は余裕のあるアカウントが避けられるのを防ぐため。
+    consider_fable: bool = True
 
 
 class Settings(BaseModel):

@@ -6,6 +6,7 @@ Claudeアカウントの見分けと、アカウントごとのquota追跡のテ
 from __future__ import annotations
 
 import json
+import time
 
 import httpx
 import pytest
@@ -475,4 +476,165 @@ async def test_a_rejected_credential_does_not_wipe_the_reading(settings: Setting
     assert [a["anthropic"]["utilization_5h"] for a in status["accounts"]] == [pytest.approx(0.3)]
     # 拒否された認証情報は、プローブ用に控えられていない / the rejected credential is not stashed
     assert app.state.accounts.primary.captured_headers["authorization"] == "Bearer good"
+    await backends.aclose()
+
+
+# ----------------------------------------------------------------------
+# 観測値の保存と復元 / saving and restoring readings
+# ----------------------------------------------------------------------
+
+
+def _reading(used_5h: float, reset_5h: float, used_7d: float, reset_7d: float, at: float):
+    from claude_spillway.quota import QuotaSnapshot
+
+    return QuotaSnapshot(
+        utilization_5h=used_5h,
+        utilization_7d=used_7d,
+        requests_remaining_ratio=None,
+        tokens_remaining_ratio=None,
+        observed_at=at,
+        reset_5h=reset_5h,
+        reset_7d=reset_7d,
+        utilization_7d_fable=0.4,
+        reset_7d_fable=reset_7d,
+        observed_at_7d_fable=at,
+    )
+
+
+def test_readings_survive_a_restart_and_elapsed_windows_count_as_full() -> None:
+    """再起動をまたいで観測値が復元され、リセット時刻を過ぎた窓は回復済みになること。
+
+    5時間窓は停止中にリセット時刻を過ぎた(回復済み)。週次窓とFableの枠はまだ続いている。
+    保存内容に認証情報は含まれない。
+    """
+    now = 1_800_000_000.0
+    before = _registry()
+    headers = {"authorization": "Bearer secret-token"}
+    account = before.confirm(before.resolve(headers, lambda: None), headers, "org-a")
+    account.captured_headers["authorization"] = "Bearer secret-token"
+    account.tracker.observe(_reading(0.9, now - 60, 0.3, now + 86400, now - 3600))
+
+    state = json.loads(json.dumps(before.export_state()))
+    assert "secret-token" not in json.dumps(state)
+    assert credential_fingerprint(headers) not in json.dumps(state)
+
+    after = _registry()
+    assert after.restore_state(state, now) == 1
+    restored = after.primary
+    snapshot = restored.tracker.last_snapshot
+    assert restored.organization_id == "org-a" and restored.identified
+    assert snapshot.utilization_5h == 0.0 and snapshot.reset_5h is None
+    assert snapshot.utilization_7d == pytest.approx(0.3) and snapshot.reset_7d == now + 86400
+    assert snapshot.utilization_7d_fable == pytest.approx(0.4)
+    # 観測時刻は元のまま(いつの値かが分かるように) / the observation time is kept
+    assert snapshot.observed_at == now - 3600
+    assert restored.captured_headers == {}
+
+
+def test_a_restored_account_is_picked_up_by_its_next_request() -> None:
+    """復元したアカウントが、再起動後の最初の通信で同じアカウントとして引き継がれること。
+
+    UUIDを運ばないクライアントでも、応答の組織で対応付く。二重に数えない。
+    """
+    now = time.time()
+    before = _registry()
+    old = {"authorization": "Bearer before-restart"}
+    before.confirm(before.resolve(old, lambda: None), old, "org-a").tracker.observe(
+        _reading(0.5, now + 600, 0.3, now + 86400, now)
+    )
+    after = _registry()
+    after.restore_state(before.export_state())
+    restored = after.primary
+
+    new = {"authorization": "Bearer after-restart"}
+    assert after.confirm(after.resolve(new, lambda: None), new, "org-a") is restored
+    assert after.accounts == [restored]
+
+
+def test_unusable_saved_state_is_ignored() -> None:
+    """壊れた保存内容や古すぎる観測値は、黙って捨てること(起動を妨げない)。
+
+    Garbage and readings past the age limit are dropped without raising.
+    """
+    now = time.time()
+    registry = _registry()
+    ancient = {"observed_at": now - 40 * 86400, "utilization_5h": 0.5}
+    assert registry.restore_state({"accounts": "nope"}) == 0
+    assert registry.restore_state({}) == 0
+    assert (
+        registry.restore_state(
+            {
+                "accounts": [
+                    {"organization_id": "org-a", "snapshot": ancient},
+                    {"organization_id": "org-b", "snapshot": {"utilization_5h": "x"}},
+                    {"snapshot": {"observed_at": now}},
+                    "garbage",
+                ]
+            }
+        )
+        == 0
+    )
+    assert len(registry.accounts) == 1 and not registry.primary.identified
+
+
+def test_an_idle_account_leaves_fallback_once_its_window_has_reset() -> None:
+    """更新されないままフォールバックに残ったアカウントが、窓のリセット後に戻ること。
+
+    控えたトークンが失効すると残量を読み直せないが、リセット時刻は分かっている。
+    """
+    now = time.time()
+    registry = _registry()
+    registry.observe_ollama(
+        OllamaSnapshot(session_utilization=0.1, weekly_utilization=0.2, observed_at=now)
+    )
+    tracker = registry.primary.tracker
+    tracker.observe(_reading(0.97, now + 100, 0.2, now + 86400, now))
+    assert tracker.mode is BackendMode.FALLBACK
+    assert tracker.roll_over(now + 50) is BackendMode.FALLBACK
+    assert tracker.roll_over(now + 101) is BackendMode.ANTHROPIC
+
+
+async def test_the_proxy_shows_restored_accounts_before_any_traffic(settings: Settings) -> None:
+    """プロキシを作り直した直後、通信が無くても前回のアカウントが残量付きで出ること。
+
+    The readings saved by one app instance are shown by the next, with no request.
+    """
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={
+                "anthropic-ratelimit-unified-5h-utilization": "0.3",
+                "anthropic-ratelimit-unified-5h-reset": str(int(time.time()) + 3600),
+                "anthropic-organization-id": "org-personal",
+            },
+            json={"id": "msg"},
+        )
+
+    def make_app():
+        backends = ProxyBackends(
+            settings,
+            anthropic_transport=httpx.MockTransport(anthropic_handler),
+            ollama_transport=httpx.MockTransport(_ollama_handler),
+        )
+        return create_app(settings, backends=backends), backends
+
+    app, backends = make_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        await client.post(
+            "/v1/messages", json=_body(_PERSONAL), headers={"authorization": "Bearer t"}
+        )
+    await app.state.recovery_probe.stop()
+    await backends.aclose()
+
+    app, backends = make_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        status = (await client.get("/_spillway/status")).json()
+    assert [(a["account_uuid"], a["anthropic"]["utilization_5h"]) for a in status["accounts"]] == [
+        (_PERSONAL, pytest.approx(0.3))
+    ]
     await backends.aclose()

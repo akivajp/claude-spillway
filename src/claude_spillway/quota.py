@@ -85,6 +85,47 @@ class QuotaSnapshot:
     #: Where this reading came from, for display and debugging.
     #: この観測値の取得元(表示・デバッグ用)。
     source: str = SOURCE_HEADERS
+    #: The weekly allowance for Fable alone - a share of the weekly window that
+    #: only Fable requests draw on, which Claude Code calls the "Fable limit".
+    #: Anthropic reports it as the ``7d_oi`` window, and only on responses to
+    #: Fable requests, so ``observed_at_7d_fable`` says how old the value is:
+    #: it is carried over across readings that do not mention it.
+    #: Fableだけの週次枠。週次窓のうちFableのリクエストだけが消費する取り分で、
+    #: Claude Codeは「Fable limit」と呼ぶ。Anthropicはこれを ``7d_oi`` という窓として、
+    #: Fableへのリクエストの応答にだけ載せて返す。そのため値は、それを含まない
+    #: 観測をまたいで引き継ぐ。``observed_at_7d_fable`` はその値がいつのものかを示す。
+    utilization_7d_fable: float | None = None
+    reset_7d_fable: float | None = None
+    observed_at_7d_fable: float | None = None
+
+    def rolled_over(self, now: float | None = None) -> QuotaSnapshot:
+        """Return this reading with every window past its reset counted as full.
+
+        A reading goes stale when nothing refreshes it - an idle account whose
+        stashed token has expired, or one restored from disk after a restart.
+        Whatever such a window used to say, it has been replenished since its
+        reset time passed, so its utilization becomes 0 and the reset time,
+        which no longer describes the current window, is dropped. Returns
+        ``self`` when no window has rolled over.
+
+        リセット時刻を過ぎた窓を、満タンに戻ったものとして数えた観測値を返す。
+        観測値は、更新する手段が無いと古くなる(控えたトークンが失効した、使われていない
+        アカウント。再起動後にディスクから復元したもの)。そうした窓は、古い値が何であれ、
+        リセット時刻を過ぎた時点で回復している。そのため使用率を0にし、現在の窓の
+        ものではなくなったリセット時刻は外す。どの窓も該当しなければ ``self`` を返す。
+        """
+        now = time.time() if now is None else now
+        changes: dict[str, Any] = {}
+        for used_name, reset_name in (
+            ("utilization_5h", "reset_5h"),
+            ("utilization_7d", "reset_7d"),
+            ("utilization_7d_fable", "reset_7d_fable"),
+        ):
+            reset = getattr(self, reset_name)
+            if reset is not None and reset <= now and getattr(self, used_name) is not None:
+                changes[used_name] = 0.0
+                changes[reset_name] = None
+        return replace(self, **changes) if changes else self
 
     def remaining_ratio(self) -> float | None:
         """Return how much subscription quota is left, as the tightest window.
@@ -101,6 +142,10 @@ class QuotaSnapshot:
         when no window is reported at all, which is the API-key billing case
         where they are the only signal there is.
 
+        The Fable allowance (``utilization_7d_fable``) is left out as well: it
+        stops Fable requests only, and every other model keeps working, so
+        counting it would fail the whole account over for one model's sake.
+
         サブスクリプションのquota残量を、最も逼迫している窓の値として返す。
         「quotaを使い切る」とは5時間窓と週次窓のことであり、これらはAnthropicが
         リセット時刻を明示する枠で、尽きたら他のバックエンドへ行くしかない。
@@ -111,6 +156,10 @@ class QuotaSnapshot:
         quotaがほぼ残っているバックエンドからトラフィックを逃がしてしまうため、
         窓が1つも読めない場合(=これらが唯一の信号であるAPIキー課金の場合)に
         限って参照する。
+
+        Fableの枠(``utilization_7d_fable``)も含めない。尽きて止まるのはFableの
+        リクエストだけで、他のモデルは動き続ける。これを数えると、1つのモデルの
+        ためにアカウント全体をフェイルオーバーさせてしまう。
         """
         windows = [
             1.0 - value
@@ -546,6 +595,19 @@ def _parse_remaining_ratio(
     return _clamped_ratio(remaining / limit)
 
 
+#: Header prefix of the window Claude Code labels "Fable limit". ``oi`` stands
+#: for "overage included": the models whose use counts against a share of the
+#: weekly window set aside for them, which at present means Fable.
+#: Claude Codeが「Fable limit」と表示する窓のヘッダー接頭辞。``oi`` は
+#: "overage included" の略で、週次窓のうち専用に取り置かれた分を消費するモデル群
+#: (現時点ではFable)を指す。
+_FABLE_HEADER_PREFIX = "anthropic-ratelimit-unified-7d_oi"
+
+#: The same window's key in the OAuth usage endpoint's payload.
+#: 同じ窓の、OAuth使用量エンドポイントの応答におけるキー。
+_FABLE_USAGE_KEY = "seven_day_overage_included"
+
+
 def parse_quota_headers(headers: httpx.Headers) -> QuotaSnapshot:
     """Build a :class:`QuotaSnapshot` from Anthropic API response headers.
 
@@ -559,6 +621,8 @@ def parse_quota_headers(headers: httpx.Headers) -> QuotaSnapshot:
     APIキー課金の場合は ``anthropic-ratelimit-{requests,tokens}-*`` が
     それぞれ付与される。両方に対応し、存在するものだけを読み取る。
     """
+    fable_raw = _parse_float(headers, f"{_FABLE_HEADER_PREFIX}-utilization")
+    fable = None if fable_raw is None else _clamped_ratio(fable_raw)
     return QuotaSnapshot(
         # 利用率ヘッダーは枠超過で1.0を超えてくるため、ここでクランプする。
         # Utilization headers exceed 1.0 when a window is overdrawn; clamp here.
@@ -586,6 +650,11 @@ def parse_quota_headers(headers: httpx.Headers) -> QuotaSnapshot:
         reset_5h=parse_timestamp(headers.get("anthropic-ratelimit-unified-5h-reset")),
         reset_7d=parse_timestamp(headers.get("anthropic-ratelimit-unified-7d-reset")),
         source=SOURCE_HEADERS,
+        # Fableだけの週次枠。Fableへのリクエストの応答にしか付かない。
+        # The Fable-only weekly allowance; present on responses to Fable requests only.
+        utilization_7d_fable=fable,
+        reset_7d_fable=parse_timestamp(headers.get(f"{_FABLE_HEADER_PREFIX}-reset")),
+        observed_at_7d_fable=None if fable is None else time.time(),
     )
 
 
@@ -619,6 +688,13 @@ def parse_usage_payload(payload: dict[str, Any]) -> QuotaSnapshot:
     """
     five_hour = payload.get("five_hour") or {}
     seven_day = payload.get("seven_day") or {}
+    # Fableだけの週次枠。この応答に載るかどうかは保証されていないため、
+    # あれば読む、無ければ空欄のままにする。
+    # The Fable-only weekly allowance. Whether this payload carries it is not
+    # guaranteed: read it when present, leave it blank otherwise.
+    fable_window = payload.get(_FABLE_USAGE_KEY)
+    fable_window = fable_window if isinstance(fable_window, dict) else {}
+    fable = _percent_to_ratio(fable_window.get("utilization"))
     return QuotaSnapshot(
         utilization_5h=_percent_to_ratio(five_hour.get("utilization")),
         utilization_7d=_percent_to_ratio(seven_day.get("utilization")),
@@ -630,6 +706,9 @@ def parse_usage_payload(payload: dict[str, Any]) -> QuotaSnapshot:
         reset_5h=parse_timestamp(five_hour.get("resets_at")),
         reset_7d=parse_timestamp(seven_day.get("resets_at")),
         source=SOURCE_USAGE_API,
+        utilization_7d_fable=fable,
+        reset_7d_fable=parse_timestamp(fable_window.get("resets_at")),
+        observed_at_7d_fable=None if fable is None else time.time(),
     )
 
 
@@ -703,6 +782,13 @@ class RoutingPolicy(str, Enum):
     #: 窓の残り時間に対してどちらが長く捌けるかを比べ、リセットまでに使い切りそうな
     #: 側を避けるための安全弁。
     BURN_RATE_BALANCE = "burn_rate_balance"
+    #: Prefer whichever side has more left in its tightest window. A backend can
+    #: only be used until the first of its windows runs out, so the least left
+    #: among them is its real headroom; windows without a reading are left out.
+    #: 最も逼迫した窓の残量が多い側を優先する。バックエンドは、最初に尽きる窓までしか
+    #: 使えないので、各窓の残量のうち最小のものが実質の余裕である。観測値の無い窓は
+    #: 計算から外す。
+    MOST_HEADROOM = "most_headroom"
 
 
 class QuotaTracker:
@@ -847,10 +933,48 @@ class QuotaTracker:
         レート制限フラグは役目を終える。ヘッダーの無い観測(中継された429、
         失敗したプローブ)はどちらとも言えないため、フラグには触れない。
         """
+        previous = self.last_snapshot
+        if (
+            snapshot.utilization_7d_fable is None
+            and previous is not None
+            and previous.utilization_7d_fable is not None
+            and (previous.reset_7d_fable is None or previous.reset_7d_fable > time.time())
+        ):
+            # Fableの枠はFableへのリクエストの応答にしか載らない。他のモデルの応答で
+            # 消してしまわないよう、直近の値を引き継ぐ。ただしリセット時刻を過ぎた値は
+            # もう正しくないので引き継がない。
+            # The Fable allowance only arrives on responses to Fable requests.
+            # Carry the last value over so another model's response does not
+            # erase it - but not past its reset, after which it is no longer true.
+            snapshot = replace(
+                snapshot,
+                utilization_7d_fable=previous.utilization_7d_fable,
+                reset_7d_fable=previous.reset_7d_fable,
+                observed_at_7d_fable=previous.observed_at_7d_fable,
+            )
         self.last_snapshot = snapshot
         if snapshot.remaining_ratio() is not None:
             self._anthropic_rate_limited = False
         return self._reevaluate()
+
+    def roll_over(self, now: float | None = None) -> BackendMode:
+        """Count windows past their reset as replenished, and re-decide if any were.
+
+        Called before the reading is used or shown, so that an account nobody
+        has refreshed does not stay stuck on numbers from a window that is
+        over - in particular, stuck in fallback after its quota came back.
+
+        リセット時刻を過ぎた窓を回復済みとして数え、該当があれば再判定する。
+        観測値を使う前・表示する前に呼ぶ。誰も更新していないアカウントが、終わった
+        窓の数値のまま(とりわけ、quotaが戻ったのにフォールバックのまま)居座らない
+        ようにするためである。
+        """
+        if self.last_snapshot is None:
+            return self.mode
+        rolled = self.last_snapshot.rolled_over(now)
+        if rolled is self.last_snapshot:
+            return self.mode
+        return self.observe(rolled)
 
     @property
     def ollama_unavailable_reason(self) -> str | None:
@@ -1035,6 +1159,10 @@ class QuotaTracker:
             target = self._burn_rate_target()
             if target is not None:
                 return self._ensure(target, "burn_rate_balance")
+        elif self._policy is RoutingPolicy.MOST_HEADROOM:
+            target = self._most_headroom_target()
+            if target is not None:
+                return self._ensure(target, "most_headroom")
 
         # 4. Hysteresis: come back to Anthropic once it has recovered enough.
         #    ヒステリシス: 十分に回復したらAnthropicへ戻す。
@@ -1078,6 +1206,38 @@ class QuotaTracker:
             current, other, other_mode = anthropic_weekly, ollama_weekly, BackendMode.FALLBACK
         else:
             current, other, other_mode = ollama_weekly, anthropic_weekly, BackendMode.ANTHROPIC
+        return other_mode if other - current >= self._balance_margin else self.mode
+
+    def _most_headroom_target(self) -> BackendMode | None:
+        """Pick the side whose tightest window has more left, or ``None`` if unknown.
+
+        Each side is reduced to one number - the least left among its windows
+        that have a reading (Anthropic: 5-hour and weekly; Ollama: session and
+        weekly, or the weekly alone when that is all there is). The Fable-only
+        allowance is not part of Anthropic's number: Ollama cannot stand in for
+        Fable, so it must not move other models' traffic. Anthropic's number is
+        weighted up, and the other side has to be ahead by the margin, so
+        near-parity neither oscillates nor leaves the subscription unused.
+
+        最も逼迫した窓の残量が多い側を返す。不明なら ``None``。
+        双方を1つの数値に畳む。観測値のある窓のうち残量が最小のものである
+        (Anthropic: 5時間窓と週次窓。Ollama: セッション窓と週次窓。週次窓しか
+        無ければそれだけ)。Fableだけの枠はAnthropic側の数値に含めない。OllamaはFableの
+        代わりにならないので、他のモデルのトラフィックを動かす理由にしてはならない。
+        Anthropic側には重みを掛け、相手側がマージン以上に優っている場合のみ切り替える。
+        拮抗時に振動せず、サブスクリプションの枠も余らせないためである。
+        """
+        if self.ollama_snapshot is None or self.last_snapshot is None:
+            return None
+        anthropic = self.last_snapshot.remaining_ratio()
+        ollama = self.ollama_snapshot.remaining_ratio()
+        if anthropic is None or ollama is None:
+            return None
+        anthropic *= self._anthropic_weight
+        if self.mode is BackendMode.ANTHROPIC:
+            current, other, other_mode = anthropic, ollama, BackendMode.FALLBACK
+        else:
+            current, other, other_mode = ollama, anthropic, BackendMode.ANTHROPIC
         return other_mode if other - current >= self._balance_margin else self.mode
 
     def _burn_rate_target(self) -> BackendMode | None:
