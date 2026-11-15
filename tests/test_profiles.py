@@ -528,7 +528,15 @@ def test_environment_credentials_give_way_to_a_signed_in_profile(tmp_path: Path)
     settings.accounts = _accounts(tmp_path, selection="first")
     (tmp_path / "team").mkdir()
     (tmp_path / "team" / ".credentials.json").write_text(
-        json.dumps({"claudeAiOauth": {"accessToken": "team-secret"}})
+        json.dumps({"claudeAiOauth": {"accessToken": "team-secret", "refreshToken": "team-refresh"}})
+    )
+    # personal は環境変数のトークンで動かしているプロファイル。そこにも claudeAiOauth は
+    # 書き込まれるが、更新用トークンの無い抜け殻であり、サインインとして使えない。
+    # personal runs on the environment's token. It still has a claudeAiOauth
+    # entry, but a husk without a refresh token that cannot sign in.
+    (tmp_path / "personal").mkdir()
+    (tmp_path / "personal" / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "", "scopes": ["user:inference"]}})
     )
     env = {"CLAUDE_CODE_OAUTH_TOKEN": "personal-long-lived", "PATH": "/bin"}
 
@@ -540,7 +548,58 @@ def test_environment_credentials_give_way_to_a_signed_in_profile(tmp_path: Path)
     assert choice.dropped_env == ("CLAUDE_CODE_OAUTH_TOKEN",)
     assert launch_env["PATH"] == "/bin"
 
-    # personal はサインイン情報を持たない: そのまま残す / no sign-in of its own: kept
+    # personal は使えるサインインを持たない: 外すと認証できなくなるので、そのまま残す。
+    # no usable sign-in of its own: dropping the token would leave it with none.
     launch_env, choice = profiles.prepare_environment(settings, tmp_path, env)
     assert launch_env["CLAUDE_CODE_OAUTH_TOKEN"] == "personal-long-lived"
     assert choice.dropped_env == ()
+
+
+def test_a_recent_choice_is_kept_for_the_directory(tmp_path: Path) -> None:
+    """残量で選んだアカウントは、同じディレクトリではしばらく使い続けること。
+
+    エディタの1ウィンドウが起動する複数のプロセスを同じアカウントに揃えるため。
+    期限が切れた場合と、そのアカウントの残量が少なくなった場合は選び直す。
+    """
+    accounts = _accounts(tmp_path)
+    recent = {str(tmp_path.resolve()): {"account": "team", "at": _NOW - 600}}
+
+    # 今は personal のほうが多いが、直近の選択(team)を継続する。
+    # personal has more now, but the recent choice (team) is kept.
+    kept = choose_account(accounts, tmp_path, {}, _status(0.1, 0.5), {}, _NOW, recent)
+    assert kept.profile is not None and kept.profile.name == "team"
+    assert kept.reason == "sticky"
+
+    # 期限切れ(既定300分)なら選び直す / past the period: chosen afresh
+    old = {str(tmp_path.resolve()): {"account": "team", "at": _NOW - 301 * 60}}
+    fresh = choose_account(accounts, tmp_path, {}, _status(0.1, 0.5), {}, _NOW, old)
+    assert fresh.profile is not None and fresh.profile.name == "personal"
+
+    # 継続中のアカウントが残り5%まで減っていれば選び直す / run low: chosen afresh
+    low = choose_account(accounts, tmp_path, {}, _status(0.1, 0.95), {}, _NOW, recent)
+    assert low.profile is not None and low.profile.name == "personal"
+    assert low.reason == "most_remaining"
+
+    # 固定は継続中の選択より優先される / a pin still outranks it
+    pins = {str(tmp_path.resolve()): {"account": "personal", "once": False}}
+    pinned = choose_account(accounts, tmp_path, {}, _status(0.1, 0.5), pins, _NOW, recent)
+    assert pinned.reason == "pin"
+
+
+def test_launches_in_one_directory_land_on_one_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同じディレクトリでの連続した起動が、残量が逆転しても同じアカウントになること。
+
+    Two launches in a row agree even though the quota flipped in between.
+    """
+    settings = Settings.load(None)
+    settings.accounts = _accounts(tmp_path)
+    readings = iter([_status(0.9, 0.2), _status(0.1, 0.6)])
+    monkeypatch.setattr(profiles, "fetch_status", lambda _settings: next(readings))
+    monkeypatch.setattr(profiles, "effective_remaining", lambda anthropic, now=None: 1 - anthropic["utilization_5h"])
+
+    _, first = profiles.prepare_environment(settings, tmp_path, {})
+    _, second = profiles.prepare_environment(settings, tmp_path, {})
+    assert (first.profile.name, first.reason) == ("team", "most_remaining")
+    assert (second.profile.name, second.reason) == ("team", "sticky")

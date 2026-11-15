@@ -295,6 +295,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "not seen by the proxy yet, so counted as full",
         "ja": "プロキシがまだ観測していないため、満タンとみなす",
     },
+    "cli.account.reason.sticky": {
+        "en": "kept from the recent choice for this directory",
+        "ja": "このディレクトリでの直近の選択を継続",
+    },
     "cli.account.reason.most_remaining": {
         "en": "the most quota left",
         "ja": "残量が最も多い",

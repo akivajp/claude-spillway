@@ -636,7 +636,9 @@ def _run_account(args: argparse.Namespace) -> None:
         console.print(f"[yellow]{t('cli.account.proxy_unreachable')}[/yellow]")
     pins = profiles.load_pins()
     try:
-        choice = profiles.choose_account(accounts, directory, os.environ, status, pins)
+        choice = profiles.choose_account(
+            accounts, directory, os.environ, status, pins, recent=profiles.load_recent()
+        )
     except profiles.UnknownAccountError as exc:
         console.print(f"[red]{exc}[/red]")
         raise SystemExit(2) from exc

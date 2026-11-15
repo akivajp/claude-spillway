@@ -119,6 +119,7 @@ The account is decided in this order:
 - An existing `CLAUDE_CONFIG_DIR` is left as it is.
 - When the chosen profile is signed in, the launcher leaves `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` out of the launch. They outrank a profile's sign-in, so left in place every profile would run as the same account.
 - In step 4 an earlier profile is still chosen while it is within `prefer_margin_pct` (10 points by default) of the best one, and an account the proxy has not seen yet counts as full.
+- An account chosen by quota is kept for that directory for `sticky_minutes` (300 by default), so the several processes an editor window starts all land on one account. It is re-chosen early if that account runs low.
 - `claude-spillway account list` shows each account's headroom and the account the current directory would get. Decisions are logged to `~/.local/share/claude-spillway/launch.log`.
 
 ### Why only `/v1/messages` fails over

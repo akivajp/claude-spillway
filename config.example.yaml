@@ -279,5 +279,12 @@ model_mapping:
 #   # An earlier profile is preferred while within this many points of the best.
 #   # 最良との差がこのポイント以内なら、先に書いたプロファイルを優先する。
 #   prefer_margin_pct: 10
+#   # A directory keeps the account chosen for it by quota for this many
+#   # minutes (unless that account runs low), so the several processes an
+#   # editor window starts all land on one account. 0 = choose every time.
+#   # 残量で選んだアカウントを、そのディレクトリではこの分数だけ使い続ける
+#   # (そのアカウントの残量が少なくなった場合を除く)。エディタの1ウィンドウが
+#   # 起動する複数のプロセスを、同じアカウントに揃えるため。0 なら毎回選び直す。
+#   sticky_minutes: 300
 
 log_level: INFO

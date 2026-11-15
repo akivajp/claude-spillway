@@ -83,6 +83,7 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 - `CLAUDE_CONFIG_DIR` が既に設定されていれば、ラッパーは上書きしません。
 - 選んだプロファイルがサインイン済みの場合、ラッパーは環境変数 `CLAUDE_CODE_OAUTH_TOKEN`・`ANTHROPIC_AUTH_TOKEN`・`ANTHROPIC_API_KEY` を外して起動します。これらはプロファイルのサインインより優先されるため、残したままだと、どのプロファイルを選んでも同じアカウントで動いてしまいます。
 - 4では、最良のアカウントとの差が `prefer_margin_pct`(既定10ポイント)以内なら、先に書いたプロファイルを選びます。プロキシがまだ見ていないアカウントは満タンとして扱います。
+- 残量で選んだアカウントは、そのディレクトリでは `sticky_minutes`(既定300分)のあいだ使い続けます。エディタの拡張機能は1ウィンドウで複数のプロセスを起動するため、それらを同じアカウントに揃えるためです。そのアカウントの残量が少なくなれば、期限前でも選び直します。
 - `claude-spillway account list` で、各アカウントの残量と、現在のディレクトリで選ばれるアカウントを確認できます。判断の履歴は `~/.local/share/claude-spillway/launch.log` に残ります。
 
 ### なぜ`/v1/messages`だけをフェイルオーバー対象にしているか

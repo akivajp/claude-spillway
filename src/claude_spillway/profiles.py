@@ -57,6 +57,10 @@ CREDENTIAL_ENV_VARS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHR
 #: ``claude-spillway account pin`` によるディレクトリ単位の固定を保存するファイル。
 PINS_FILE_NAME = "account-pins.json"
 
+#: File remembering which account was last chosen by quota for each directory.
+#: ディレクトリごとに、残量で最後に選んだアカウントを覚えておくファイル。
+RECENT_FILE_NAME = "account-recent.json"
+
 #: File the launcher appends each decision to.
 #: 起動ラッパーが判断のたびに1行ずつ追記するログファイル。
 LAUNCH_LOG_FILE_NAME = "launch.log"
@@ -80,9 +84,9 @@ class Choice:
 
     profile: AccountProfile | None
     #: One of: not_configured, env, config_dir_set, pin, project, first,
-    #: proxy_unreachable, most_remaining.
+    #: proxy_unreachable, most_remaining, sticky.
     #: not_configured / env / config_dir_set / pin / project / first /
-    #: proxy_unreachable / most_remaining のいずれか。
+    #: proxy_unreachable / most_remaining / sticky のいずれか。
     reason: str
     #: Remaining ratio (0-1) per profile name, when quota was consulted.
     #: ``None`` for an account the proxy has no reading for.
@@ -149,18 +153,28 @@ def profile_identity(profile: AccountProfile) -> tuple[str | None, str | None]:
 
 
 def has_stored_sign_in(profile: AccountProfile) -> bool:
-    """Whether the profile's config directory holds a Claude sign-in of its own.
+    """Whether the profile's config directory holds a usable Claude sign-in of its own.
 
-    Only the presence of the ``claudeAiOauth`` key in its ``.credentials.json``
-    is checked; the values are not read. Where the sign-in lives elsewhere (the
+    A ``claudeAiOauth`` entry alone is not enough. A profile that is run on a
+    credential from the environment (``CLAUDE_CODE_OAUTH_TOKEN``) still gets
+    such an entry written into it, but one with no refresh token - a husk that
+    cannot sign anything in. Taking that for a sign-in and dropping the
+    environment credential leaves the profile with no working credential at
+    all. So a refresh token must be there; only whether it is present is
+    checked, its value is not used. Where the sign-in lives elsewhere (the
     macOS keychain) this is ``False``.
 
-    プロファイルの設定ディレクトリが、自前のClaudeのサインインを持っているかどうか。
-    ``.credentials.json`` に ``claudeAiOauth`` キーがあるかだけを見て、値は読まない。
-    サインインが別の場所にある環境(macOSのキーチェーン)では ``False`` になる。
+    プロファイルの設定ディレクトリが、使えるClaudeのサインインを自前で持っているかどうか。
+    ``claudeAiOauth`` があるだけでは足りない。環境変数の認証情報
+    (``CLAUDE_CODE_OAUTH_TOKEN``)で動かしているプロファイルにもこの項目は書き込まれるが、
+    更新用トークンを持たない抜け殻であり、それ単体ではサインインできない。これを
+    サインインとみなして環境変数の認証情報を外すと、そのプロファイルは有効な認証情報を
+    1つも持たなくなる。そのため更新用トークンがあることを条件にする。見るのは有無だけで、
+    値は使わない。サインインが別の場所にある環境(macOSのキーチェーン)では ``False`` になる。
     """
     credentials = _read_json(expand_dir(profile.config_dir) / ".credentials.json")
-    return isinstance(credentials.get("claudeAiOauth"), dict)
+    oauth = credentials.get("claudeAiOauth")
+    return isinstance(oauth, dict) and bool(oauth.get("refreshToken"))
 
 
 def _text(value: Any) -> str | None:
@@ -301,6 +315,55 @@ def clear_pin(directory: Path, path: Path | None = None) -> bool:
         return False
     save_pins(pins, path)
     return True
+
+
+def recent_path() -> Path:
+    """Where the recent quota-based choices are kept.
+
+    残量による直近の選択の保存先。
+    """
+    return user_data_dir() / RECENT_FILE_NAME
+
+
+def load_recent(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read the recent choices: ``{directory: {"account": name, "at": epoch}}``.
+
+    直近の選択を読む。形は ``{ディレクトリ: {"account": 名前, "at": エポック秒}}``。
+    """
+    recent = _read_json(path or recent_path()).get("recent")
+    if not isinstance(recent, dict):
+        return {}
+    return {
+        directory: entry
+        for directory, entry in recent.items()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("account"), str)
+        and isinstance(entry.get("at"), (int, float))
+    }
+
+
+def remember_choice(
+    directory: Path, account: str, keep_seconds: float, path: Path | None = None
+) -> None:
+    """Record that ``account`` was just chosen by quota for ``directory``.
+
+    Entries older than ``keep_seconds`` are dropped on the way, so the file
+    does not grow with every directory ever visited.
+
+    ``directory`` に対して ``account`` を残量で選んだことを記録する。
+    ``keep_seconds`` より古い記録はここで捨てる(訪れたディレクトリの数だけ
+    ファイルが膨らみ続けないようにするため)。
+    """
+    target = path or recent_path()
+    now = time.time()
+    recent = {
+        key: entry for key, entry in load_recent(target).items() if now - entry["at"] < keep_seconds
+    }
+    recent[str(directory.resolve())] = {"account": account, "at": now}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    temporary.write_text(json.dumps({"recent": recent}, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, target)
 
 
 def _ancestors(directory: Path) -> list[str]:
@@ -587,6 +650,7 @@ def choose_account(
     status: Mapping[str, Any] | None,
     pins: Mapping[str, Mapping[str, Any]],
     now: float | None = None,
+    recent: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Choice:
     """Decide which account a session starting in ``directory`` should use.
 
@@ -595,14 +659,18 @@ def choose_account(
     ``projects`` entry in the config, and only then quota - the account with
     the most left, an earlier profile winning while it is within
     ``prefer_margin_pct`` of the best. ``status`` is the proxy's status
-    payload, or ``None`` when it could not be read.
+    payload, or ``None`` when it could not be read. ``recent`` holds the
+    earlier quota-based choices per directory: one still within
+    ``sticky_minutes`` is kept, unless that account has run low since.
 
     ``directory`` で始まるセッションが使うべきアカウントを決める。
     順に、環境変数 :data:`ACCOUNT_ENV_VAR`、明示された ``CLAUDE_CONFIG_DIR``
     (そのまま尊重する)、ディレクトリへの固定、設定の ``projects``、そして最後に
     quota(残量が最も多いアカウント。ただし最良との差が ``prefer_margin_pct``
     以内なら先に書いたプロファイル)。``status`` はプロキシのステータスで、
-    読めなかった場合は ``None``。
+    読めなかった場合は ``None``。``recent`` はディレクトリごとの、残量による
+    以前の選択。``sticky_minutes`` 以内のものは、そのアカウントの残量がその後
+    少なくなっていない限り、そのまま使い続ける。
     """
     if not accounts.profiles:
         return Choice(None, "not_configured")
@@ -638,13 +706,29 @@ def choose_account(
         remaining[profile.name] = (
             effective_remaining(account.get("anthropic") or {}, now) if account else None
         )
+    margin = accounts.prefer_margin_pct / 100.0
+    # このディレクトリに対する直近の選択が期限内なら、それを使い続ける。
+    # エディタ拡張機能は1ウィンドウで複数のプロセスを起動するため、そのたびに
+    # 選び直すと、会話と補助プロセスが別のアカウントになりうる。ただし、その
+    # アカウントの残量が少なくなっていれば、期限前でも選び直す。
+    # Keep a recent choice for this directory while it is fresh. An editor
+    # extension starts several processes per window, and choosing anew for each
+    # could split a conversation and its helpers across accounts. It is dropped
+    # early once that account has run low.
+    moment = time.time() if now is None else now
+    entry = (recent or {}).get(str(directory.resolve()))
+    if entry is not None and moment - entry["at"] < accounts.sticky_minutes * 60:
+        kept = next((p for p in accounts.profiles if p.name == entry["account"]), None)
+        if kept is not None:
+            left = remaining[kept.name]
+            if left is None or left >= margin:
+                return Choice(kept, "sticky", remaining)
     # プロキシがまだ見ていないアカウントは満タンとして扱う。低く見積もると
     # 一度も選ばれず、いつまでも観測できないままになるため。
     # An account the proxy has not seen yet counts as full: assumed low, it
     # would never be chosen, and so never be seen.
     known = {name: 1.0 if value is None else value for name, value in remaining.items()}
     best = max(known.values())
-    margin = accounts.prefer_margin_pct / 100.0
     for profile in accounts.profiles:
         if known[profile.name] >= best - margin:
             return Choice(profile, "most_remaining", remaining)
@@ -744,7 +828,30 @@ def prepare_environment(
     # ステータスの問い合わせは、残量で選ぶ場合に限る(起動を遅らせないため)。
     # The status is only asked for when quota decides, to keep the start quick.
     status = fetch_status(settings) if needs_status else None
-    choice = choose_account(accounts, directory, env, status, pins)
+    choice = choose_account(accounts, directory, env, status, pins, recent=load_recent())
+    informed = choice.remaining is not None and any(
+        value is not None for value in choice.remaining.values()
+    )
+    # プロキシが何も観測していない状態(再起動直後など)での選択は、根拠が無いので
+    # 記録しない。記録すると、当て推量の結果を数時間引きずってしまう。
+    # A choice made while the proxy has no reading at all (right after a
+    # restart, say) is a guess, and is not recorded: it would otherwise stick
+    # for hours.
+    if (
+        choice.reason == "most_remaining"
+        and choice.profile is not None
+        and accounts.sticky_minutes > 0
+        and informed
+    ):
+        # 残量で選び直したときだけ記録する。使い続けている間は時刻を更新しないので、
+        # 開きっぱなしのウィンドウでも、期限が来れば選び直される。
+        # Recorded only on a fresh quota-based choice. The time is not renewed
+        # while the choice is being kept, so even a window that stays open gets
+        # a fresh choice once the period is up.
+        try:
+            remember_choice(directory, choice.profile.name, accounts.sticky_minutes * 60)
+        except OSError:
+            pass
 
     launch_env = dict(env)
     if choice.profile is not None:

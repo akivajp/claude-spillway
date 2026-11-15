@@ -522,6 +522,17 @@ class AccountsConfig(BaseModel):
     #: 先に書いたプロファイルを選ぶ。並び順が優先順位になり、わずかな差で
     #: セッションが散らばらない。
     prefer_margin_pct: float = 10.0
+    #: With most_remaining, how long a directory keeps the account that was
+    #: chosen for it, in minutes. Claude Code's editor extensions start several
+    #: processes per window, and re-choosing for each could put one window on
+    #: two accounts. The choice is dropped early if that account runs low
+    #: (below prefer_margin_pct). 0 chooses afresh every time.
+    #: most_remaining のとき、あるディレクトリに対して選んだアカウントを使い続ける
+    #: 時間(分)。Claude Codeのエディタ拡張機能は1ウィンドウで複数のプロセスを
+    #: 起動するため、そのたびに選び直すと、1つのウィンドウが2つのアカウントに
+    #: またがりうる。そのアカウントの残量が少なくなれば(prefer_margin_pct 未満)、
+    #: 期限前でも選び直す。0 なら毎回選び直す。
+    sticky_minutes: float = 300.0
 
 
 class Settings(BaseModel):
