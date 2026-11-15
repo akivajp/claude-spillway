@@ -434,3 +434,45 @@ def test_monitor_shows_a_table_per_account() -> None:
     assert "Anthropic quota · 22222222" in text
     assert "11111111: OLLAMA (fallback)" in text
     assert "22222222: ANTHROPIC" in text
+
+
+async def test_a_rejected_credential_does_not_wipe_the_reading(settings: Settings) -> None:
+    """認証に失敗した応答で、直前の残量の観測値を消さないこと。
+
+    401 にはquotaの情報が無い。取り込むと、アカウントの残量が不明に戻ってしまう。
+    """
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/oauth/usage":
+            return httpx.Response(404, json={})
+        if request.headers["authorization"] == "Bearer stale":
+            return httpx.Response(401, json={"error": {"message": "expired"}})
+        return httpx.Response(
+            200,
+            headers={
+                "anthropic-ratelimit-unified-5h-utilization": "0.3",
+                "anthropic-organization-id": "org-personal",
+            },
+            json={"id": "msg"},
+        )
+
+    backends = ProxyBackends(
+        settings,
+        anthropic_transport=httpx.MockTransport(anthropic_handler),
+        ollama_transport=httpx.MockTransport(_ollama_handler),
+    )
+    app = create_app(settings, backends=backends)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        good = {"authorization": "Bearer good"}
+        await client.post("/v1/messages", json=_body(_PERSONAL), headers=good)
+        rejected = await client.post(
+            "/v1/messages", json=_body(_PERSONAL), headers={"authorization": "Bearer stale"}
+        )
+        assert rejected.status_code == 401
+        status = (await client.get("/_spillway/status")).json()
+    await app.state.recovery_probe.stop()
+    assert [a["anthropic"]["utilization_5h"] for a in status["accounts"]] == [pytest.approx(0.3)]
+    # 拒否された認証情報は、プローブ用に控えられていない / the rejected credential is not stashed
+    assert app.state.accounts.primary.captured_headers["authorization"] == "Bearer good"
+    await backends.aclose()

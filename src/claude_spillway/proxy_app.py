@@ -633,6 +633,15 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         # Reached by requests that are not failover targets, by those arriving
         # in ANTHROPIC mode, and by those Ollama just answered with a 402.
         response, snapshot = await backends.forward_to_anthropic(request, body)
+        if response.status_code in (401, 403):
+            # 認証に失敗した応答は、quotaについて何も語らない。観測値として取り込むと、
+            # 使用率の無い空の観測で直前の値を消してしまい、拒否された認証情報を
+            # プローブ用に控えることにもなる。何も記録せずにそのまま返す。
+            # A response that failed authentication says nothing about quota.
+            # Taken in, its empty reading would wipe the last real one, and the
+            # rejected credential would be stashed for probing. Relay it and
+            # record nothing.
+            return to_streaming_response(response)
         if account is not None:
             # レスポンスが名指しする組織で、アカウントを確定する(同じアカウントが
             # 複数の組織に属する場合、ここで初めて区別がつく)。認証ヘッダーを
