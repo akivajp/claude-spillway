@@ -247,3 +247,44 @@ def test_no_language_is_missing_a_label() -> None:
             # ANTHROPIC など固有名詞は同一で正しいため、既知のものだけ許容する。
             # Proper nouns such as ANTHROPIC are legitimately identical.
             assert untranslated == ["badge_anthropic"], untranslated
+
+
+async def test_demo_serves_the_dashboard_over_made_up_data() -> None:
+    """デモが、ダッシュボードと作りもののステータスだけを配信すること。
+
+    The made-up status must have the shape of the real one, so that the
+    dashboard and the TUI render it exactly as they would real data; and the
+    demo must not answer anything else, least of all an inference request.
+    """
+    import httpx as _httpx
+    from rich.console import Console
+
+    from claude_spillway.demo import create_demo_app, demo_status
+    from claude_spillway.monitor import _build_renderable
+
+    app = create_demo_app()
+    transport = _httpx.ASGITransport(app=app)
+    async with _httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        page = await client.get("/_spillway/")
+        status = (await client.get("/_spillway/status")).json()
+        refused = await client.post("/v1/messages", json={})
+    assert page.status_code == 200 and "claude-spillway" in page.text
+    assert refused.status_code in (404, 405)
+
+    # 実物のステータスと同じキーを持つこと(片方だけが変わって食い違わないように)。
+    # The same keys as the real status, so the two cannot drift apart unnoticed.
+    real_app = create_app(Settings.load(None))
+    async with _httpx.AsyncClient(
+        transport=_httpx.ASGITransport(app=real_app), base_url="http://testserver"
+    ) as client:
+        real = (await client.get("/_spillway/status")).json()
+    assert set(status) == set(real)
+    assert set(status["anthropic"]) == set(real["anthropic"])
+    assert set(status["ollama"]) == set(real["ollama"])
+    assert [account["name"] for account in status["accounts"]] == ["personal", "team"]
+
+    # TUIも同じデータをそのまま描けること / the TUI renders the same data as is
+    console = Console(record=True, width=110)
+    console.print(_build_renderable(demo_status(), "http://x/status", "http://x/", None))
+    text = console.export_text()
+    assert "personal" in text and "team" in text and "Ollama Cloud" in text

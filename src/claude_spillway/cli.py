@@ -71,6 +71,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     monitor.add_argument("--port", type=int, default=8787, help=t("cli.monitor.port"))
     monitor.add_argument("--interval", type=float, default=1.0, help=t("cli.monitor.interval"))
 
+    # 作りもののデータでダッシュボードを配信する。何も中継しない。
+    # Serves the dashboard over made-up data; relays nothing.
+    demo = subparsers.add_parser("demo", help=t("cli.demo.help"))
+    demo.add_argument("--host", type=str, default="127.0.0.1", help=t("cli.demo.host"))
+    demo.add_argument("--port", type=int, default=8788, help=t("cli.demo.port"))
+
     login = subparsers.add_parser("ollama-login", help=t("cli.login.help"))
     login.add_argument("-c", "--config", type=Path, default=None, help=t("cli.login.config"))
     login.add_argument("--headed", action="store_true", help=t("cli.login.headed"))
@@ -464,6 +470,20 @@ def _run_monitor(args: argparse.Namespace) -> None:
     run_monitor(host=args.host, port=args.port, interval=args.interval)
 
 
+def _run_demo(args: argparse.Namespace) -> None:
+    """``claude-spillway demo``: serve the dashboard over made-up data.
+
+    ``claude-spillway demo``: 作りもののデータでダッシュボードを配信する。
+    """
+    import uvicorn
+
+    from .demo import create_demo_app
+
+    url = f"http://{args.host}:{args.port}/_spillway/"
+    console.print(t("cli.demo.started", url=url, port=args.port))
+    uvicorn.run(create_demo_app(), host=args.host, port=args.port, log_level="warning")
+
+
 def _run_ollama_login(args: argparse.Namespace) -> None:
     # Playwright は任意依存のため、このサブコマンドを使うときだけ読み込む。
     # Playwright is optional, so the login module is imported only on demand.
@@ -745,6 +765,8 @@ def main() -> None:
         _run_monitor(args)
     elif args.command == "ollama-login":
         _run_ollama_login(args)
+    elif args.command == "demo":
+        _run_demo(args)
     elif args.command == "account":
         _run_account(args)
 

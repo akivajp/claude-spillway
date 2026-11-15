@@ -112,6 +112,25 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Polling interval in seconds",
         "ja": "ポーリング間隔(秒)",
     },
+    # --- demo ---------------------------------------------------------------
+    "cli.demo.help": {
+        "en": "Serve the dashboard over made-up data, to see what it looks like (relays nothing)",
+        "ja": "作りもののデータでダッシュボードを配信し、見た目を確かめる(何も中継しない)",
+    },
+    "cli.demo.host": {"en": "Host to listen on", "ja": "待受ホスト"},
+    "cli.demo.port": {"en": "Port to listen on", "ja": "待受ポート"},
+    "cli.demo.started": {
+        "en": (
+            "Demo dashboard with made-up data: {url}\n"
+            "TUI: claude-spillway monitor --port {port}\n"
+            "This is not a proxy - do not point Claude Code at it. Ctrl+C to stop."
+        ),
+        "ja": (
+            "作りもののデータによるデモ用ダッシュボード: {url}\n"
+            "TUI: claude-spillway monitor --port {port}\n"
+            "これはプロキシではありません(Claude Codeを向けないでください)。Ctrl+C で終了します。"
+        ),
+    },
     # --- account ------------------------------------------------------------
     "cli.account.help": {
         "en": "Show or pin which Claude account a directory's sessions use",

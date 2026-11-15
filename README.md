@@ -21,13 +21,22 @@ Claude subscription and Ollama Cloud, and you'd rather burn through your
 (often cheaper, more relaxed) Ollama quota automatically instead of getting
 hard-blocked by Anthropic rate limits mid-session.
 
-![The claude-spillway dashboard, showing both backends side by side with their remaining quota, reset countdowns and switching thresholds](https://raw.githubusercontent.com/akivajp/claude-spillway/main/docs/images/dashboard-en.png)
+![The claude-spillway dashboard, showing each Claude account's 5-hour window, weekly window and Fable weekly limit next to Ollama Cloud's quota](https://raw.githubusercontent.com/akivajp/claude-spillway/main/docs/images/dashboard-en.png)
 
-Both backends at a glance, in the browser: how much of each window is left,
+Every backend at a glance, in the browser: how much of each window is left,
 how long until it resets, and markers for the thresholds the proxy switches
-on. The proxy serves the page itself at `http://127.0.0.1:8787/_spillway/`,
-so there is nothing extra to run, and `monitor` prints the address. It is
-available in English and Japanese, switchable from the page.
+on. With several Claude accounts there is a card per account, each showing
+whether that account is currently failed over. The proxy serves the page
+itself at `http://127.0.0.1:8787/_spillway/`, so there is nothing extra to
+run, and `monitor` prints the address. It is available in English and
+Japanese, switchable from the page.
+
+`claude-spillway monitor` shows the same thing in a terminal.
+
+![The claude-spillway monitor TUI, with a quota table per account and one for Ollama Cloud](https://raw.githubusercontent.com/akivajp/claude-spillway/main/docs/images/monitor-en.png)
+
+Both pictures are of the demo (`claude-spillway demo`), which runs on made-up
+data - use it to see the views for yourself without any real account.
 
 ## How it works
 
@@ -492,6 +501,12 @@ easy to grep and to search for online.
 ```bash
 uv run pytest      # unit + integration tests (no network access needed)
 uv run ruff check . # lint
+```
+
+```bash
+claude-spillway demo                                         # serve the dashboard over made-up data (http://127.0.0.1:8788/_spillway/)
+claude-spillway monitor --port 8788                          # the same data in the TUI
+uv run --extra login python scripts/dashboard_screenshot.py  # retake the README images (from the demo data)
 ```
 
 Tests exercise the full request/response path (including the mode switch

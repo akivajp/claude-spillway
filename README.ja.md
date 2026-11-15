@@ -11,9 +11,15 @@
 
 これは非常に具体的な悩みを解決するために作りました: Claudeサブスクリプションと Ollama Cloud の両方に課金しているなら、セッション途中でAnthropicのレート制限に完全にブロックされてしまうより、(多くの場合より安価で余裕のある) Ollamaのquotaを自動的に消費してほしい、というものです。
 
-![claude-spillwayのダッシュボード。両バックエンドの残量・リセットまでの時間・切替閾値を並べて表示](docs/images/dashboard-ja.png)
+![claude-spillwayのダッシュボード。Claudeアカウントごとの5時間窓・週次窓・Fable週次枠の残量と、Ollama Cloudの残量を並べて表示](docs/images/dashboard-ja.png)
 
-両バックエンドの状況をブラウザで一覧できます。各ウィンドウの残量、リセットまでのカウントダウン、プロキシが切り替える閾値の目盛りが並びます。ページはプロキシ自身が `http://127.0.0.1:8787/_spillway/` で配信するため別のプロセスは不要で、`monitor` の画面にもURLが表示されます。日本語・英語はページ上で切り替えられます。
+各バックエンドの状況をブラウザで一覧できます。各ウィンドウの残量、リセットまでのカウントダウン、プロキシが切り替える閾値の目盛りが並びます。複数のClaudeアカウントで使っている場合は、アカウントごとにカードが並び、フェイルオーバーの状態もアカウントごとに分かります。ページはプロキシ自身が `http://127.0.0.1:8787/_spillway/` で配信するため別のプロセスは不要で、`monitor` の画面にもURLが表示されます。日本語・英語はページ上で切り替えられます。
+
+同じ内容をターミナルで見るのが `claude-spillway monitor` です。
+
+![claude-spillway monitorのTUI。アカウントごとの残量の表と、Ollama Cloudの表を表示](docs/images/monitor-ja.png)
+
+上の2枚は、作りもののデータによるデモ(`claude-spillway demo`)の画面です。手元で見た目を確かめたい場合も、このコマンドで実際のアカウント無しに表示できます。
 
 ## 仕組み
 
@@ -346,6 +352,12 @@ CLAUDE_SPILLWAY_LANG=ja claude-spillway monitor  # 日本語に固定
 ```bash
 uv run pytest       # ユニットテスト・結合テスト(ネットワーク接続不要)
 uv run ruff check .  # lint
+```
+
+```bash
+claude-spillway demo                                         # 作りもののデータでダッシュボードを配信(http://127.0.0.1:8788/_spillway/)
+claude-spillway monitor --port 8788                          # 同じデータをTUIで見る
+uv run --extra login python scripts/dashboard_screenshot.py  # READMEの画像を撮り直す(デモのデータから)
 ```
 
 テストはモード切替・ヒステリシスのロジックも含めてリクエスト/レスポンスの全経路を`httpx.MockTransport`で検証しているため、オフラインで実行でき、実際のAnthropic/Ollamaのquotaも一切消費しません。
