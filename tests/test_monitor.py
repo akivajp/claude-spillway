@@ -173,3 +173,19 @@ def test_session_expiry_row(days: int, expected: str) -> None:
     # 境界の丸めに左右されないよう半日ずらす / offset by half a day to avoid rounding edges
     rendered = _fmt_session_expiry(time.time() + days * 86400 + 43200)
     assert expected in rendered
+
+
+@pytest.mark.parametrize(("language", "expected"), [("en", "failover off"), ("ja", "フォールバック停止中")])
+def test_unavailable_ollama_is_left_out(language: str, expected: str) -> None:
+    """Ollamaが使えない間は表ごと出さず、閾値の代わりに停止中の旨を示すこと。
+
+    While Ollama is unusable its table is left out, and the footer says failover
+    is off instead of listing thresholds.
+    """
+    i18n.set_language(language)
+    ollama = {**_OBSERVED_DATA["ollama"], "available": False, "unavailable_reason": "no_allocation"}
+    text = _render_to_text({**_OBSERVED_DATA, "ollama": ollama})
+    assert expected in text
+    # Ollamaの表にしか出ない行が無いこと / no row that only the Ollama table has
+    assert i18n.t("monitor.row.relayed") not in text
+    assert "recovery" not in text

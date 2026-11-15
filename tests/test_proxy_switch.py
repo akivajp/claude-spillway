@@ -712,3 +712,122 @@ async def test_saved_session_is_reread_and_a_new_cookie_clears_expiry(settings: 
     assert data["session_expires"] == 1900000000.0
     assert data["weekly_utilization"] == pytest.approx(0.2)
     await backends.aclose()
+
+
+#: 課金停止後の設定ページ。使用率メーターが無く、従量課金の残高が $0。
+#: The settings page of a lapsed account: no usage meters, a $0 balance.
+_OLLAMA_SETTINGS_PAGE_NO_PLAN = """
+<h2>Usage credits<span id="usage-plan">Pay as you go</span></h2>
+<span id="extra-usage-balance">$0</span>
+"""
+
+
+async def test_account_without_allowance_turns_failover_off(settings: Settings) -> None:
+    """メーター無し・残高0のアカウントはフェイルオーバー先から外れ、枠が戻れば復帰すること。
+
+    An account with no meters and a zero balance stops being a failover target,
+    is reported as unavailable, and comes back once the meters do.
+    """
+    settings.ollama.session_cookie = "abc"
+    settings.ollama.usage_page_interval_seconds = 0.0
+    page = {"body": _OLLAMA_SETTINGS_PAGE_NO_PLAN}
+    backends = _ollama_web_backends(
+        settings, lambda request: httpx.Response(200, text=page["body"])
+    )
+    app = create_app(settings, backends=backends)
+    probe = app.state.recovery_probe
+    tracker = app.state.tracker
+
+    await probe._refresh_ollama_usage()
+    assert tracker.ollama_unavailable_reason == "no_allocation"
+    assert probe.ollama_usage_problem is None
+    # Anthropicが429でも、行き先が無いのでAnthropicのまま。
+    # Even a 429 leaves it on Anthropic: there is nowhere else to go.
+    assert tracker.note_anthropic_rate_limited() is BackendMode.ANTHROPIC
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        data = (await client.get("/_spillway/status")).json()["ollama"]
+    assert data["available"] is False
+    assert data["unavailable_reason"] == "no_allocation"
+
+    page["body"] = _OLLAMA_SETTINGS_PAGE
+    await probe._refresh_ollama_usage()
+    assert tracker.ollama_unavailable_reason is None
+    assert tracker.mode is BackendMode.FALLBACK
+    await backends.aclose()
+
+
+async def test_402_from_ollama_is_resent_to_anthropic(settings: Settings) -> None:
+    """Ollamaの402はクライアントへ返さずAnthropicへ送り直し、以後フェイルオーバーしないこと。
+
+    A 402 from Ollama is not passed on: the request is re-sent to Anthropic,
+    and failover stays off afterwards.
+    """
+    calls = {"ollama": 0}
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json=_OLLAMA_TAGS_BODY)
+        if request.url.path == "/api/usage":
+            return httpx.Response(200, json=_OLLAMA_USAGE_BODY)
+        calls["ollama"] += 1
+        return httpx.Response(402, json={"error": "payment required"})
+
+    backends = ProxyBackends(
+        settings,
+        # 残り5%: フェイルオーバー閾値(10%)を下回り続ける。
+        # 5% left: stays below the 10% failover threshold throughout.
+        anthropic_transport=httpx.MockTransport(_anthropic_messages_handler([0.95])),
+        ollama_transport=httpx.MockTransport(ollama_handler),
+    )
+    app = create_app(settings, backends=backends)
+    body = {"model": "claude-sonnet-5", "messages": []}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        first = await client.post("/v1/messages", json=body, headers={"x-api-key": "k"})
+        assert first.status_code == 200
+        assert app.state.tracker.mode is BackendMode.FALLBACK
+
+        second = await client.post("/v1/messages", json=body, headers={"x-api-key": "k"})
+        assert second.status_code == 200
+        assert second.json()["id"] == "msg_test"
+        assert calls["ollama"] == 1
+        assert app.state.tracker.mode is BackendMode.ANTHROPIC
+        assert app.state.tracker.ollama_unavailable_reason == "payment_required"
+
+        third = await client.post("/v1/messages", json=body, headers={"x-api-key": "k"})
+        assert third.json()["id"] == "msg_test"
+        assert calls["ollama"] == 1
+    await backends.aclose()
+
+
+async def test_without_an_api_key_ollama_is_not_configured(settings: Settings) -> None:
+    """APIキーが無ければ未設定として扱い、フェイルオーバーしないこと。
+
+    Without an API key Ollama counts as not configured and is never failed over to.
+    """
+    settings.ollama.api_key = ""
+    backends = ProxyBackends(
+        settings,
+        anthropic_transport=httpx.MockTransport(_anthropic_messages_handler([0.95])),
+        ollama_transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+    )
+    app = create_app(settings, backends=backends)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        for _ in range(2):
+            response = await client.post(
+                "/v1/messages",
+                json={"model": "claude-sonnet-5", "messages": []},
+                headers={"x-api-key": "k"},
+            )
+            assert response.json()["id"] == "msg_test"
+        data = (await client.get("/_spillway/status")).json()
+    assert data["mode"] == "anthropic"
+    assert data["ollama"]["available"] is False
+    assert data["ollama"]["unavailable_reason"] == "not_configured"
+    await backends.aclose()

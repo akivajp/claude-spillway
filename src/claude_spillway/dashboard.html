@@ -160,6 +160,9 @@ table.kv th { color: var(--muted); font-weight: 450; white-space: nowrap; paddin
 table.kv td { font-variant-numeric: tabular-nums; word-break: break-word; }
 table.kv tr.hide { display: none; }
 .note.hide { display: none; }
+/* Ollamaが使えない間はカードごと、またフッターのポリシー欄も隠す。
+   While Ollama is unusable its whole card goes, and so does the footer's policy. */
+.card.hide, footer .hide { display: none; }
 
 .note { margin-top: .8rem; color: var(--muted); font-size: .76rem; }
 footer { margin-top: 1rem; color: var(--muted); font-size: .78rem; }
@@ -227,7 +230,7 @@ footer code { font-size: .95em; }
       </table>
     </section>
 
-    <section class="card">
+    <section class="card" id="o-card">
       <h2>Ollama Cloud</h2>
       <div class="sub" id="o-sub"></div>
       <div id="o-metrics"></div>
@@ -246,8 +249,8 @@ footer code { font-size: .95em; }
   </div>
 
   <footer id="footer" hidden>
-    <span id="f-thresholds"></span> ·
-    <span id="f-policy"></span> ·
+    <span id="f-thresholds"></span><span id="f-policy-part"> ·
+    <span id="f-policy"></span></span> ·
     <span id="f-uptime"></span>
   </footer>
 </div>
@@ -403,10 +406,17 @@ function render(data) {
   // --- Anthropic ---
   const fallbackAt = (th.fallback_pct ?? 0) / 100;
   const recoveryAt = (th.recovery_pct ?? 0) / 100;
-  const marks = [
+  // Ollamaをフェイルオーバー先として使えるか。古いサーバーはこの項目を返さない
+  // ため、false と明示された場合だけ「使えない」とみなす。
+  // Whether Ollama can serve as the failover target. Older servers do not send
+  // the field, so only an explicit false counts as "cannot".
+  const ollamaAvailable = o.available !== false;
+  // 使えない間はフェイルオーバーが起きないので、閾値の目盛りも意味を持たない。
+  // While it cannot, no failover happens, so the threshold ticks mean nothing.
+  const marks = ollamaAvailable ? [
     { at: fallbackAt, color: "var(--bad)", title: L.mark_fallback },
     { at: recoveryAt, color: "var(--accent)", title: L.mark_recovery },
-  ];
+  ] : null;
   const am = document.getElementById("a-metrics");
   am.replaceChildren(
     metric(L.window_5h, remaining(a.utilization_5h), a.reset_5h, false, marks),
@@ -420,6 +430,10 @@ function render(data) {
   setText("a-observed", fmtClock(a.observed_at));
 
   // --- Ollama ---
+  // 使えない間(未設定・利用枠なし・402)はカードごと隠す。理由はフッターに出す。
+  // Hidden as a whole while unusable (not configured, no allowance, 402); the
+  // footer says why.
+  document.getElementById("o-card").classList.toggle("hide", !ollamaAvailable);
   // 設定ページから読んだ実測のリセット時刻があればそれを優先し、無い場合だけ
   // 推定値(~付き)を出す。推定の注記も推定値を出しているときだけ表示する。
   // Prefer the measured resets from the settings page; fall back to the ~
@@ -460,7 +474,17 @@ function render(data) {
   setText("o-error", o.last_error || "");
 
   // --- footer ---
-  setText("f-thresholds", L.thresholds.replace("{fallback}", th.fallback_pct ?? "?").replace("{recovery}", th.recovery_pct ?? "?"));
+  // Ollamaが使えない間は閾値もポリシーも働かないため、代わりに
+  // 「フォールバック停止中」とその理由を出す。
+  // While Ollama is unusable neither the thresholds nor the policy apply, so
+  // say that failover is off, and why, in their place.
+  if (ollamaAvailable) {
+    setText("f-thresholds", L.thresholds.replace("{fallback}", th.fallback_pct ?? "?").replace("{recovery}", th.recovery_pct ?? "?"));
+  } else {
+    const why = L["unavailable_" + o.unavailable_reason] || o.unavailable_reason || "?";
+    setText("f-thresholds", L.fallback_off.replace("{reason}", why));
+  }
+  document.getElementById("f-policy-part").classList.toggle("hide", !ollamaAvailable);
   setText("f-policy", L.policy.replace("{policy}", data.policy ?? "?"));
   const up = Math.floor((data.uptime_seconds ?? 0) / 60);
   setText("f-uptime", L.uptime.replace("{h}", Math.floor(up / 60)).replace("{m}", up % 60));

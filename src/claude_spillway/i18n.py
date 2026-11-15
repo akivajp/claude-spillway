@@ -487,6 +487,26 @@ _MESSAGES: dict[str, dict[str, str]] = {
         ),
         "ja": ("fallback閾値: 残り{fallback}% 未満で切替 / recovery閾値: 残り{recovery}%以上で復帰"),
     },
+    # Shown in place of the thresholds and policy while Ollama cannot be used at
+    # all; the reasons are keyed by quota.OLLAMA_UNAVAILABLE_REASONS.
+    # Ollamaがそもそも使えない間、閾値とポリシーの代わりに表示する。理由は
+    # quota.OLLAMA_UNAVAILABLE_REASONS と対応する。
+    "monitor.footer.fallback_off": {
+        "en": "failover off: {reason}",
+        "ja": "フォールバック停止中: {reason}",
+    },
+    "monitor.ollama.unavailable.not_configured": {
+        "en": "Ollama Cloud is not configured",
+        "ja": "Ollama Cloudが未設定です",
+    },
+    "monitor.ollama.unavailable.no_allocation": {
+        "en": "the Ollama Cloud account has no usage allowance",
+        "ja": "Ollama Cloudのアカウントに利用枠がありません",
+    },
+    "monitor.ollama.unavailable.payment_required": {
+        "en": "Ollama Cloud answered 402 (payment required)",
+        "ja": "Ollama Cloudが402(支払いが必要)を返しました",
+    },
     # --- Browser dashboard / ブラウザ用ダッシュボード -----------------------
     # Only strings the TUI has no equivalent for live here; everything the two
     # views share is reused from the monitor.* keys above, so the two never

@@ -16,6 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from .i18n import t
+from .quota import OLLAMA_UNAVAILABLE_REASONS
 
 
 def _remaining(utilization: float | None) -> float | None:
@@ -253,6 +254,22 @@ def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | Non
         )
     if ollama.get("last_error"):
         ollama_table.add_row(t("monitor.row.last_error"), f"[red]{ollama['last_error']}[/red]", "", "")
+
+    # Ollamaをフェイルオーバー先として使えるか。古いサーバーはこの項目を返さない
+    # ため、False と明示された場合だけ「使えない」とみなす。
+    # Whether Ollama can serve as the failover target. Older servers do not send
+    # the field, so only an explicit False counts as "cannot".
+    if ollama.get("available") is False:
+        # 使えない間(未設定・利用枠なし・402)はOllamaの表ごと出さない。閾値と
+        # ポリシーも働かないため、代わりにフォールバック停止中である旨と理由を示す。
+        # While unusable (not configured, no allowance, 402) the Ollama table is
+        # left out altogether. The thresholds and policy do not apply either, so
+        # say that failover is off, and why, in their place.
+        reason = ollama.get("unavailable_reason") or "?"
+        key = "monitor.ollama.unavailable." + reason
+        why = t(key) if reason in OLLAMA_UNAVAILABLE_REASONS else reason
+        footer = Panel(t("monitor.footer.fallback_off", reason=why), border_style="dim")
+        return Group(header, table, footer)
 
     footer = Panel(
         t(

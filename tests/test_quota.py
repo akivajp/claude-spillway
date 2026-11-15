@@ -19,6 +19,7 @@ from claude_spillway.quota import (
     QuotaSnapshot,
     QuotaTracker,
     RoutingPolicy,
+    parse_ollama_credit_balance,
     parse_ollama_usage,
     parse_ollama_usage_page,
     parse_quota_headers,
@@ -838,3 +839,55 @@ def test_a_measured_zero_outranks_a_flagged_zero() -> None:
     tracker.observe_ollama(_ollama(session=0.1, weekly=1.0))
     assert tracker.note_anthropic_rate_limited() is BackendMode.ANTHROPIC
     assert tracker.last_reason == "ollama_exhausted"
+
+
+def test_parse_ollama_credit_balance() -> None:
+    """設定ページの従量課金残高を読むこと。欄が無い・読めない場合は None。
+
+    Reads the pay-as-you-go balance off the settings page; None without one.
+    """
+    page = '<h2>Usage credits</h2><span id="extra-usage-balance" class="x">$0</span><p>later $9</p>'
+    assert parse_ollama_credit_balance(page) == 0.0
+    assert parse_ollama_credit_balance('<span id="extra-usage-balance">$1,234.50</span>') == 1234.5
+    assert parse_ollama_credit_balance('<span id="extra-usage-balance">n/a</span>') is None
+    assert parse_ollama_credit_balance(_OLLAMA_SETTINGS_PAGE) is None
+    assert parse_ollama_credit_balance("") is None
+
+
+def test_unavailable_ollama_is_never_failed_over_to() -> None:
+    """Ollamaが使えない間は、Anthropicが逼迫・429でもフェイルオーバーしないこと。
+
+    While Ollama is unusable, neither a low reading nor a 429 fails over to it,
+    and the stale usage reading is dropped.
+    """
+    tracker = QuotaTracker(fallback_threshold_pct=10.0, recovery_threshold_pct=20.0)
+    tracker.observe_ollama(_ollama(session=0.1, weekly=0.2))
+    assert tracker.observe(_anthropic(0.95, 0.5)) is BackendMode.FALLBACK
+
+    assert tracker.mark_ollama_unavailable("no_allocation") is BackendMode.ANTHROPIC
+    assert tracker.last_reason == "ollama_unavailable"
+    assert tracker.ollama_snapshot is None
+    assert tracker.observe(_anthropic(0.99, 0.5)) is BackendMode.ANTHROPIC
+    assert tracker.note_anthropic_rate_limited() is BackendMode.ANTHROPIC
+
+    # メーターが読めた = 利用枠が戻った。判定が解け、再びフェイルオーバーする。
+    # Meters are back, so the allowance is: the mark retires and failover resumes.
+    assert tracker.observe_ollama(_ollama(session=0.1, weekly=0.2)) is BackendMode.FALLBACK
+    assert tracker.ollama_unavailable_reason is None
+
+
+def test_payment_required_mark_lapses_on_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """402による判定は使用率の観測では解けず、時間で失効すること。
+
+    A 402 mark survives a usage reading and lapses only with time.
+    """
+    tracker = QuotaTracker(fallback_threshold_pct=10.0, recovery_threshold_pct=20.0)
+    tracker.mark_ollama_unavailable("payment_required", retry_after_seconds=60.0)
+    tracker.observe_ollama(_ollama(session=0.1, weekly=0.2))
+    assert tracker.ollama_unavailable_reason == "payment_required"
+    assert tracker.observe(_anthropic(0.95, 0.5)) is BackendMode.ANTHROPIC
+
+    later = time.time() + 61.0
+    monkeypatch.setattr(time, "time", lambda: later)
+    assert tracker.ollama_unavailable_reason is None
+    assert tracker.observe(_anthropic(0.95, 0.5)) is BackendMode.FALLBACK

@@ -19,7 +19,7 @@ from .backends import ProxyBackends, to_streaming_response
 from .config import Settings
 from .i18n import get_language, negotiate_language, set_language, supported_languages, t
 from .models import DirectModelRegistry
-from .quota import BackendMode, QuotaTracker, RoutingPolicy
+from .quota import OLLAMA_PAYMENT_RETRY_SECONDS, BackendMode, QuotaTracker, RoutingPolicy
 from .recovery import RecoveryProbe
 
 logger = logging.getLogger("claude_spillway.proxy")
@@ -72,6 +72,10 @@ _DASHBOARD_LABELS: dict[str, str] = {
     "session_expired": "monitor.session.expired",
     "waiting": "monitor.waiting.body",
     "thresholds": "monitor.footer.thresholds",
+    "fallback_off": "monitor.footer.fallback_off",
+    "unavailable_not_configured": "monitor.ollama.unavailable.not_configured",
+    "unavailable_no_allocation": "monitor.ollama.unavailable.no_allocation",
+    "unavailable_payment_required": "monitor.ollama.unavailable.payment_required",
     "reset_in": "monitor.reset.in",
     "window_5h": "monitor.row.window_5h",
     "window_7d": "monitor.row.window_7d",
@@ -220,6 +224,12 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         reverse_failover_min_5h_pct=routing.reverse_failover_min_5h_pct,
         reverse_failover_cooldown_seconds=routing.reverse_failover_cooldown_seconds,
     )
+    if not settings.ollama.api_key:
+        # APIキーが無ければOllamaへは送れない。フェイルオーバー先が無いものとして
+        # 扱い、監視画面にもOllama側を出さない。
+        # Without an API key nothing can be sent to Ollama: there is no failover
+        # target, and the monitoring views leave the Ollama side out.
+        tracker.mark_ollama_unavailable("not_configured")
     # 名前でのルーティング(直結)は、quotaによるルーティングとは独立している。
     # レジストリはプロキシとバックグラウンドの取得処理で共有する。
     # Name-based (direct) routing is independent of quota-based routing.
@@ -286,6 +296,15 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
                     "source": snapshot.source if snapshot else None,
                 },
                 "ollama": {
+                    # フェイルオーバー先として使えるか。false の間はフェイルオーバー
+                    # せず、監視画面もOllama側を表示しない。理由は
+                    # quota.OLLAMA_UNAVAILABLE_REASONS のいずれか。
+                    # Whether Ollama can serve as the failover target. While
+                    # false the proxy never fails over and the views hide the
+                    # Ollama side; the reason is one of
+                    # quota.OLLAMA_UNAVAILABLE_REASONS.
+                    "available": tracker.ollama_unavailable_reason is None,
+                    "unavailable_reason": tracker.ollama_unavailable_reason,
                     # Account-wide usage, read from the ollama.com settings page
                     # (or, without a session cookie, Ollama's usage endpoint).
                     # ollama.comの設定ページ(セッションCookie未設定時は使用量
@@ -436,66 +455,90 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
             )
             return to_streaming_response(response)
 
-        if not is_failover_target or tracker.mode is BackendMode.ANTHROPIC:
-            recovery_probe.capture_auth_headers(header_map)
-            response, snapshot = await backends.forward_to_anthropic(request, body)
-            if is_failover_target:
+        if is_failover_target and tracker.mode is BackendMode.FALLBACK:
+            target_model = (
+                settings.model_mapping.resolve(requested_model) if requested_model else None
+            )
+            try:
+                response = await backends.forward_to_ollama(request, body, target_model)
+            finally:
+                # Ollamaが続けて失敗しているなら、Anthropicへ戻すかをトラッカーが判断する。
+                # 例外で抜ける場合も通したいので finally に置く。
+                # Let the tracker decide whether to go back to Anthropic when Ollama
+                # keeps failing. In `finally` so it also runs when this raises.
+                failures = backends.ollama_stats.consecutive_failures
                 previous_mode = tracker.mode
-                new_mode = tracker.observe(snapshot)
+                new_mode = tracker.note_ollama_failures(failures)
                 if new_mode is not previous_mode:
-                    ratio = snapshot.remaining_ratio() or 0.0
                     logger.warning(
-                        "quota running low (remaining=%.1f%%); switching backend %s -> %s",
-                        ratio * 100,
+                        "ollama failed %d times in a row; switching backend %s -> %s",
+                        failures,
+                        previous_mode.value,
+                        new_mode.value,
+                    )
+            if response.status_code != 402:
+                return to_streaming_response(response)
+            # 402 = このアカウントには支払える枠が無い。何度送っても同じ結果になる
+            # ため、連続失敗の回数を待たずにOllamaを行き先から外す。このリクエストも
+            # 402のまま返さず、下のAnthropic経路へ送り直す。Anthropicが尽きていれば
+            # そちらの429が返るが、そのほうが実態(Anthropicのquota切れ)を正しく伝える。
+            # 402 means the account has nothing to pay with, and retrying cannot
+            # change that: take Ollama out of the running now rather than after
+            # a run of failures. This request is not answered with the 402
+            # either - it falls through to the Anthropic path below. If
+            # Anthropic is spent its 429 comes back instead, which is the truer
+            # account of what is wrong.
+            await response.aclose()
+            tracker.mark_ollama_unavailable(
+                "payment_required", retry_after_seconds=OLLAMA_PAYMENT_RETRY_SECONDS
+            )
+            logger.warning(
+                "ollama answered 402 (payment required); failover is off for %.0f minutes "
+                "and this request is re-sent to anthropic",
+                OLLAMA_PAYMENT_RETRY_SECONDS / 60,
+            )
+
+        # ここに来るのは、フェイルオーバー対象外のリクエスト、Anthropicモードの
+        # リクエスト、またはOllamaが402を返して送り直すリクエストのいずれか。
+        # Reached by requests that are not failover targets, by those arriving
+        # in ANTHROPIC mode, and by those Ollama just answered with a 402.
+        recovery_probe.capture_auth_headers(header_map)
+        response, snapshot = await backends.forward_to_anthropic(request, body)
+        if is_failover_target:
+            previous_mode = tracker.mode
+            new_mode = tracker.observe(snapshot)
+            if new_mode is not previous_mode:
+                ratio = snapshot.remaining_ratio() or 0.0
+                logger.warning(
+                    "quota running low (remaining=%.1f%%); switching backend %s -> %s",
+                    ratio * 100,
+                    previous_mode.value,
+                    new_mode.value,
+                )
+                recovery_probe.start()
+            # A 429 usually carries no utilization headers, so the observe()
+            # above learned nothing; record the rejection itself, or the
+            # proxy stays parked on a backend that refuses every request.
+            # But when the same response *does* report the windows, it has
+            # already said how much is left - and a rejection while a window
+            # still has room is a short-term rate limit, which clears on its
+            # own in seconds. Treating that as exhaustion moved traffic off a
+            # perfectly healthy Anthropic.
+            # 429には通常 使用率ヘッダーが載らず、上のobserve()では何も学べない
+            # ため、拒否そのものを記録しないと全リクエストを拒否するバックエンドに
+            # 留まり続けてしまう。一方、同じ応答が窓の値を返している場合は残量を
+            # 名言しているのであり、窓に余裕がある状態での拒否は数秒で解ける短期
+            # レート制限である。これを枯渇として扱うと、健全なAnthropicから
+            # トラフィックを逃がしてしまう。
+            if response.status_code == 429 and snapshot.remaining_ratio() is None:
+                new_mode = tracker.note_anthropic_rate_limited()
+                if new_mode is not previous_mode:
+                    logger.warning(
+                        "anthropic returned 429; switching backend %s -> %s",
                         previous_mode.value,
                         new_mode.value,
                     )
                     recovery_probe.start()
-                # A 429 usually carries no utilization headers, so the observe()
-                # above learned nothing; record the rejection itself, or the
-                # proxy stays parked on a backend that refuses every request.
-                # But when the same response *does* report the windows, it has
-                # already said how much is left - and a rejection while a window
-                # still has room is a short-term rate limit, which clears on its
-                # own in seconds. Treating that as exhaustion moved traffic off a
-                # perfectly healthy Anthropic.
-                # 429には通常 使用率ヘッダーが載らず、上のobserve()では何も学べない
-                # ため、拒否そのものを記録しないと全リクエストを拒否するバックエンドに
-                # 留まり続けてしまう。一方、同じ応答が窓の値を返している場合は残量を
-                # 名言しているのであり、窓に余裕がある状態での拒否は数秒で解ける短期
-                # レート制限である。これを枯渇として扱うと、健全なAnthropicから
-                # トラフィックを逃がしてしまう。
-                if response.status_code == 429 and snapshot.remaining_ratio() is None:
-                    new_mode = tracker.note_anthropic_rate_limited()
-                    if new_mode is not previous_mode:
-                        logger.warning(
-                            "anthropic returned 429; switching backend %s -> %s",
-                            previous_mode.value,
-                            new_mode.value,
-                        )
-                        recovery_probe.start()
-            return to_streaming_response(response)
-
-        # Reached only when this is the failover target AND we are in FALLBACK.
-        # ここに来るのは is_failover_target かつ tracker.mode が FALLBACK の場合のみ。
-        target_model = settings.model_mapping.resolve(requested_model) if requested_model else None
-        try:
-            response = await backends.forward_to_ollama(request, body, target_model)
-        finally:
-            # Ollamaが続けて失敗しているなら、Anthropicへ戻すかをトラッカーが判断する。
-            # 例外で抜ける場合も通したいので finally に置く。
-            # Let the tracker decide whether to go back to Anthropic when Ollama
-            # keeps failing. In `finally` so it also runs when this raises.
-            failures = backends.ollama_stats.consecutive_failures
-            previous_mode = tracker.mode
-            new_mode = tracker.note_ollama_failures(failures)
-            if new_mode is not previous_mode:
-                logger.warning(
-                    "ollama failed %d times in a row; switching backend %s -> %s",
-                    failures,
-                    previous_mode.value,
-                    new_mode.value,
-                )
         return to_streaming_response(response)
 
     return app

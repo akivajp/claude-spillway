@@ -118,6 +118,24 @@ rather than an error.
 Without a cookie, Ollama's quota stays unknown and routing behaves as if Ollama
 had headroom (the `ollama_min_remaining_pct` guard cannot engage).
 
+### When Ollama Cloud cannot be used
+
+While any of the following holds, Ollama Cloud is treated as unusable as a
+failover target. The proxy does not fail over (Anthropic's quota is used to the
+end), and the dashboard and the TUI hide the Ollama card together with the
+thresholds and policy, showing "failover off" and the reason instead.
+
+| Reason | Detected when | Cleared |
+|---|---|---|
+| `not_configured` | `ollama.api_key` is empty | Set it and restart |
+| `no_allocation` | The settings page has no usage meters and a $0 pay-as-you-go balance (a lapsed subscription) | Automatically, once the meters can be read again |
+| `payment_required` | Ollama answered a failed-over request with HTTP 402 | Retried after one hour |
+
+A request that got the 402 is not passed back to the client; it is re-sent to
+Anthropic. The state is also reported as `ollama.available` /
+`ollama.unavailable_reason` by `/_spillway/status`. Direct routing by model
+name (`direct_models`) is not subject to this.
+
 ### About Ollama's reset times (estimated)
 
 The settings page reports exact reset times. Only when a reading comes without

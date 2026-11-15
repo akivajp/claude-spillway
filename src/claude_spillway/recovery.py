@@ -29,6 +29,7 @@ from .quota import (
     OllamaSnapshot,
     QuotaSnapshot,
     QuotaTracker,
+    parse_ollama_credit_balance,
     parse_ollama_usage,
     parse_ollama_usage_page,
     parse_quota_headers,
@@ -277,6 +278,12 @@ class RecoveryProbe:
         # 再起動なしで拾うため(読み取りは小さなJSON1つで安い)。
         # Re-read the saved session every time, so a cookie refreshed by
         # ollama-login is picked up without a restart (one small JSON file).
+        if not self._settings.ollama.api_key:
+            # APIキーが無ければOllamaへは送れない。使用率を読む意味もない
+            # (トラッカーには起動時に not_configured として伝えてある)。
+            # Without an API key nothing can be sent to Ollama, so its usage is
+            # not worth reading (the tracker was told not_configured at startup).
+            return
         session = load_ollama_session(self._settings.ollama)
         self.ollama_session_expires = session.expires if session else None
         if session is not None:
@@ -339,6 +346,22 @@ class RecoveryProbe:
             return None
         snapshot = parse_ollama_usage_page(response.text)
         if snapshot is None:
+            balance = parse_ollama_credit_balance(response.text)
+            if balance is not None and balance <= 0:
+                # メーターが無く、従量課金の残高も0 = 使える枠が何も無い。
+                # ページの形が変わったのではなく、課金が止まっている状態である。
+                # フェイルオーバー先から外し、監視画面にも出さない。
+                # No meters and a zero pay-as-you-go balance: there is nothing
+                # to spend. This is a lapsed plan, not a redesigned page, so
+                # Ollama stops being a failover target and leaves the views.
+                if self._tracker.ollama_unavailable_reason != "no_allocation":
+                    logger.warning(
+                        "ollama account has no usage allowance (no meters, balance $0); "
+                        "failover to ollama is off until it has one again"
+                    )
+                self.ollama_usage_problem = None
+                self._tracker.mark_ollama_unavailable("no_allocation")
+                return None
             # ページの形が変わった可能性がある。直る可能性もあるため止めはしないが、
             # 毎回ログを出さないよう、状態が変わったときだけ報告する。
             # The page may have been redesigned. Keep trying in case it is

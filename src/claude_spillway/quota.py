@@ -350,6 +350,15 @@ _OLLAMA_METER_RE = re.compile(
 )
 
 
+#: id of the element showing the pay-as-you-go credit balance on that page.
+#: 同ページで従量課金クレジットの残高を表示している要素のid。
+_OLLAMA_BALANCE_ELEMENT_ID = "extra-usage-balance"
+
+#: "$12.34" から金額を取り出す(桁区切りのカンマは事前に除く)。
+#: Pulls the amount out of "$12.34" (thousands separators removed beforehand).
+_OLLAMA_BALANCE_RE = re.compile(r"\$\s*(\d+(?:\.\d+)?)")
+
+
 class _OllamaUsagePageParser(HTMLParser):
     """Extract Ollama's usage meters from the settings page's server-rendered HTML.
 
@@ -374,6 +383,12 @@ class _OllamaUsagePageParser(HTMLParser):
         #: 週次メーターのセグメントから取ったモデル別リクエスト数。
         #: Per-model request counts, from the weekly meter's segments.
         self.models: dict[str, int] = {}
+        #: 従量課金クレジットの残高欄(例: "$0")の文字列。欄が無ければ None。
+        #: Text of the pay-as-you-go credit balance (e.g. "$0"); None without one.
+        self.balance_text: str | None = None
+        # 残高欄の要素の中にいる間だけ True。その間のテキストを balance_text に溜める。
+        # True only while inside the balance element, whose text is collected.
+        self._in_balance = False
         # 直前に開いたトラック要素のメーターlabel。トラック内のセグメントと、
         # その後に続くリセット時刻の要素を、どのメーターに帰属させるかに使う。
         # The meter of the track most recently opened: segments inside it and
@@ -382,6 +397,12 @@ class _OllamaUsagePageParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = {name: value or "" for name, value in attrs}
+        if attributes.get("id") == _OLLAMA_BALANCE_ELEMENT_ID:
+            # 残高欄の開始。中身のテキストは handle_data で受け取る。
+            # The balance element opens; its text arrives through handle_data.
+            self._in_balance = True
+            self.balance_text = ""
+            return
         if "data-usage-track" in attributes:
             # トラック要素の aria-label から使用率を読む。
             # Read the utilization off the track's aria-label.
@@ -413,6 +434,16 @@ class _OllamaUsagePageParser(HTMLParser):
             moment = parse_timestamp(attributes["data-time"])
             if moment is not None and self._current_meter is not None:
                 self.reset.setdefault(self._current_meter, moment)
+
+    def handle_data(self, data: str) -> None:
+        if self._in_balance and self.balance_text is not None:
+            self.balance_text += data
+
+    def handle_endtag(self, tag: str) -> None:
+        # 残高欄は入れ子を持たない単一のspanなので、最初の終了タグで閉じる。
+        # The balance element is a single span with no children, so the first
+        # end tag closes it.
+        self._in_balance = False
 
     def snapshot(self, observed_at: float) -> OllamaSnapshot | None:
         """Build the snapshot, or ``None`` when no meter was found.
@@ -452,6 +483,28 @@ def parse_ollama_usage_page(html: str, observed_at: float | None = None) -> Olla
         # crashing on malformed markup.
         return None
     return parser.snapshot(observed_at if observed_at is not None else time.time())
+
+
+def parse_ollama_credit_balance(html: str) -> float | None:
+    """Read the pay-as-you-go credit balance (USD) off the settings page.
+
+    Returns ``None`` when the page shows no balance or it cannot be read as a
+    number. Together with the absence of usage meters, a balance of zero is how
+    an account with nothing to spend shows up.
+
+    設定ページから従量課金クレジットの残高(USD)を読む。残高欄が無い場合や
+    数値として読めない場合は ``None``。使用率メーターが無く、かつ残高が0である
+    ことが、「使える枠が何も無いアカウント」の見え方である。
+    """
+    parser = _OllamaUsagePageParser()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001  # html.parser は奇形入力で例外を投げうる
+        return None
+    if parser.balance_text is None:
+        return None
+    match = _OLLAMA_BALANCE_RE.search(parser.balance_text.replace(",", ""))
+    return float(match.group(1)) if match else None
 
 
 def _parse_float(headers: httpx.Headers, name: str) -> float | None:
@@ -580,6 +633,27 @@ def parse_usage_payload(payload: dict[str, Any]) -> QuotaSnapshot:
     )
 
 
+#: Why Ollama cannot serve as the failover target at all (as opposed to merely
+#: being low on quota). While one of these holds, the proxy never fails over
+#: and the monitoring views hide the Ollama side.
+#:   not_configured   : no ``ollama.api_key``
+#:   no_allocation    : the settings page shows no usage meters and a zero balance
+#:   payment_required : an inference request was answered with HTTP 402
+#: Ollamaがフェイルオーバー先としてそもそも使えない理由(quotaが少ないだけの
+#: 状態とは別)。いずれかに該当する間、プロキシはフェイルオーバーせず、
+#: 監視画面もOllama側を表示しない。
+#:   not_configured   : ``ollama.api_key`` が未設定
+#:   no_allocation    : 設定ページに使用率メーターが無く、残高も0
+#:   payment_required : 推論リクエストにHTTP 402が返った
+OLLAMA_UNAVAILABLE_REASONS = ("not_configured", "no_allocation", "payment_required")
+
+#: How long a 402 keeps Ollama off-limits before it is tried again. A retry
+#: costs one rejected request, which the proxy re-sends to Anthropic anyway.
+#: 402を受けてからOllamaを再び試すまでの時間。再試行のコストは拒否される
+#: リクエスト1件のみで、それもプロキシがAnthropicへ送り直す。
+OLLAMA_PAYMENT_RETRY_SECONDS = 3600.0
+
+
 class RoutingPolicy(str, Enum):
     """How to choose between the two backends while neither is critical.
 
@@ -656,6 +730,13 @@ class QuotaTracker:
         #: Ollama is off-limits until this time, after a burst of failures.
         #: 連続失敗を受けて、この時刻まではOllamaを使わない。
         self._ollama_blocked_until: float = 0.0
+        #: One of :data:`OLLAMA_UNAVAILABLE_REASONS` while Ollama cannot be
+        #: used at all, with the time the mark lapses (``None`` = until a
+        #: reading says otherwise).
+        #: Ollamaがそもそも使えない間の理由(:data:`OLLAMA_UNAVAILABLE_REASONS`)と、
+        #: その判定が失効する時刻(``None`` なら別の観測で覆るまで)。
+        self._ollama_unavailable_reason: str | None = None
+        self._ollama_unavailable_until: float | None = None
         #: True while the latest Anthropic fact is a 429. Rate-limit rejections
         #: carry no utilization headers, so without this flag "no data" would
         #: keep the proxy parked on a backend that refuses every request. The
@@ -688,12 +769,60 @@ class QuotaTracker:
             self._anthropic_rate_limited = False
         return self._reevaluate()
 
+    @property
+    def ollama_unavailable_reason(self) -> str | None:
+        """Why Ollama cannot be used at all, or ``None`` while it can.
+
+        Ollamaがそもそも使えない理由。使える間は ``None``。
+        """
+        if (
+            self._ollama_unavailable_until is not None
+            and time.time() >= self._ollama_unavailable_until
+        ):
+            # 期限付きの判定(402)が失効した。次のフェイルオーバーで試し直す。
+            # A timed mark (402) has lapsed; the next failover tries again.
+            self._ollama_unavailable_reason = None
+            self._ollama_unavailable_until = None
+        return self._ollama_unavailable_reason
+
+    def mark_ollama_unavailable(
+        self, reason: str, retry_after_seconds: float | None = None
+    ) -> BackendMode:
+        """Record that Ollama cannot serve at all, and go back to Anthropic.
+
+        The last usage reading is dropped with it: it describes an allowance
+        the account no longer has, and keeping it would leave a stale number on
+        screen and in the routing decision.
+
+        Ollamaがそもそも使えないことを記録し、Anthropicへ戻す。
+        直前の使用率の観測値も同時に捨てる。もう存在しない利用枠についての値で
+        あり、残しておくと古い数値が画面にもルーティング判断にも居座るため。
+        """
+        self._ollama_unavailable_reason = reason
+        self._ollama_unavailable_until = (
+            time.time() + retry_after_seconds if retry_after_seconds is not None else None
+        )
+        self.ollama_snapshot = None
+        return self._reevaluate()
+
     def observe_ollama(self, snapshot: OllamaSnapshot) -> BackendMode:
         """Take in a new Ollama reading and re-decide the backend.
 
+        A reading with usage meters proves the account has an allowance again,
+        so it retires a ``no_allocation`` mark. A 402 mark is left to lapse on
+        its own: meters and a 402 can coexist (a model outside the plan), and
+        clearing it here would send the next request straight back into it.
+
         新しいOllamaの観測値を取り込み、バックエンドを再判定する。
+        使用率メーターが読めたことは利用枠が戻った証拠なので、``no_allocation``
+        の判定を解除する。402による判定は時間で失効させる。メーターと402は両立し
+        うる(プラン外のモデル等)ため、ここで解除すると次のリクエストが同じ402を
+        踏みに行ってしまう。
         """
         self.ollama_snapshot = snapshot
+        if self._ollama_unavailable_reason == "no_allocation":
+            self._ollama_unavailable_reason = None
+            self._ollama_unavailable_until = None
         return self._reevaluate()
 
     def note_anthropic_rate_limited(self) -> BackendMode:
@@ -772,6 +901,11 @@ class QuotaTracker:
 
         # 1. Guards that rule Ollama out entirely.
         #    Ollamaを使えなくする条件(最優先)。
+        if self.ollama_unavailable_reason is not None:
+            # 未設定・利用枠なし・402。Anthropicの残量がどうであれ行き先にならない。
+            # Not configured, no allowance, or 402: not a destination, whatever
+            # Anthropic's headroom is.
+            return self._ensure(BackendMode.ANTHROPIC, "ollama_unavailable")
         if now < self._ollama_blocked_until:
             return self._ensure(BackendMode.ANTHROPIC, "ollama_cooldown")
         # Below Ollama's floor, stand down while Anthropic reads at least as
