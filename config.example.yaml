@@ -242,4 +242,42 @@ model_mapping:
     - match: "claude-haiku-*"
       target: gemma4:31b-cloud  # 256K tokens / 256Kトークン
 
+# Several Claude accounts (optional). The proxy tracks each account's quota on
+# its own without this section; it is only needed to have
+# `claude-spillway-launch` choose which account a NEW session starts under.
+# The launcher sets CLAUDE_CONFIG_DIR and runs Claude Code - it never touches a
+# credential. Sign in to each account once with:
+#   CLAUDE_CONFIG_DIR=<config_dir> claude   (then /login)
+# Order of choice: the CLAUDE_SPILLWAY_ACCOUNT environment variable, a pin made
+# with `claude-spillway account pin`, `projects` below, then quota.
+#
+# 複数のClaudeアカウント(任意)。この節が無くても、プロキシはアカウントごとのquotaを
+# 追跡する。必要になるのは、新しいセッションをどのアカウントで始めるかを
+# `claude-spillway-launch` に選ばせる場合だけ。ラッパーは CLAUDE_CONFIG_DIR を
+# 設定してClaude Codeを起動するだけで、認証情報には触れない。各アカウントへの
+# サインインは、一度だけ次のように行う:
+#   CLAUDE_CONFIG_DIR=<config_dir> claude   (起動後に /login)
+# 選ぶ順は、環境変数 CLAUDE_SPILLWAY_ACCOUNT、`claude-spillway account pin` による
+# 固定、下記の projects、最後に残量。
+# accounts:
+#   profiles:
+#     - name: personal
+#       config_dir: ~/.claude
+#     - name: team
+#       config_dir: ~/.claude-profiles/team
+#       # Sessions started under these directories always use this account.
+#       # これらのディレクトリ配下で始めるセッションは、常にこのアカウントを使う。
+#       projects:
+#         - ~/work/acme/*
+#       # Only where it cannot be read from config_dir (e.g. macOS keychain).
+#       # config_dir から読めない場合のみ指定(macOSのキーチェーン等)。
+#       # organization_id: 00000000-0000-0000-0000-000000000000
+#   # most_remaining = the account with the most quota left; first = always the
+#   # first profile.
+#   # most_remaining = 残量が最も多いアカウント。first = 常に先頭のプロファイル。
+#   selection: most_remaining
+#   # An earlier profile is preferred while within this many points of the best.
+#   # 最良との差がこのポイント以内なら、先に書いたプロファイルを優先する。
+#   prefer_margin_pct: 10
+
 log_level: INFO

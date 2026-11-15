@@ -112,6 +112,193 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Polling interval in seconds",
         "ja": "ポーリング間隔(秒)",
     },
+    # --- account ------------------------------------------------------------
+    "cli.account.help": {
+        "en": "Show or pin which Claude account a directory's sessions use",
+        "ja": "ディレクトリのセッションが使うClaudeアカウントを確認・固定する",
+    },
+    "cli.account.add.help": {
+        "en": "Create a profile for another Claude account, add it to the config, and sign in",
+        "ja": "別のClaudeアカウント用のプロファイルを作り、設定に追加して、サインインする",
+    },
+    "cli.account.add.name": {
+        "en": "Name for the account (letters, digits, . _ -)",
+        "ja": "アカウントに付ける名前(英数字と . _ -)",
+    },
+    "cli.account.add.config_dir": {
+        "en": "The account's config directory (default: ~/.claude-profiles/NAME)",
+        "ja": "アカウントの設定ディレクトリ(デフォルト: ~/.claude-profiles/名前)",
+    },
+    "cli.account.add.no_share": {
+        "en": "Do not symlink history, plugins and settings from the main config directory",
+        "ja": "メインの設定ディレクトリから履歴・プラグイン・設定をリンクしない",
+    },
+    "cli.account.add.no_login": {
+        "en": "Do not start `claude auth login` afterwards",
+        "ja": "続けて `claude auth login` を起動しない",
+    },
+    "cli.account.add.bad_name": {
+        "en": "{name!r} cannot be used as an account name (letters, digits, . _ - only)",
+        "ja": "{name!r} はアカウント名に使えません(英数字と . _ - のみ)",
+    },
+    "cli.account.add.exists": {
+        "en": "An account named {name!r} is already configured.",
+        "ja": "アカウント {name!r} は既に設定されています。",
+    },
+    "cli.account.add.reserved": {
+        "en": "{name!r} is the name given to the account already in use; pick another.",
+        "ja": "{name!r} は、いま使っているアカウントに付ける名前です。別の名前を指定してください。",
+    },
+    "cli.account.add.dir_in_use": {
+        "en": "{path} is already the config directory of the account {name!r}.",
+        "ja": "{path} は既にアカウント {name!r} の設定ディレクトリです。",
+    },
+    "cli.account.add.config_failed": {
+        "en": "Could not edit {path}: {error}. Nothing was changed.",
+        "ja": "{path} を編集できませんでした: {error}。何も変更していません。",
+    },
+    "cli.account.add.dir_ready": {
+        "en": "Profile directory: {path}",
+        "ja": "プロファイルのディレクトリ: {path}",
+    },
+    "cli.account.add.shared": {
+        "en": "Shared with {path} by symlink: {entries}",
+        "ja": "{path} とシンボリックリンクで共有: {entries}",
+    },
+    "cli.account.add.kept": {
+        "en": "Already present in the profile, left as they are: {entries}",
+        "ja": "プロファイルに既にあるため、そのままにしたもの: {entries}",
+    },
+    "cli.account.add.share_failed": {
+        "en": "Could not create the symlinks ({error}); the profile is not shared.",
+        "ja": "シンボリックリンクを作れませんでした({error})。共有なしで続けます。",
+    },
+    "cli.account.add.config_written": {
+        "en": "Added to {path}: {names}",
+        "ja": "{path} に追加: {names}",
+    },
+    "cli.account.add.login_now": {
+        "en": "Signing in to the account {name!r} (Claude Code stores the sign-in in the profile):",
+        "ja": "アカウント {name!r} にサインインします(サインイン情報はClaude Codeがプロファイルへ保存します):",
+    },
+    "cli.account.add.login_later": {
+        "en": "Sign in to it with: {command}",
+        "ja": "サインインは次のコマンドで行ってください: {command}",
+    },
+    "cli.account.add.login_failed": {
+        "en": "The sign-in did not complete. Run it again with: {command}",
+        "ja": "サインインが完了しませんでした。次のコマンドでやり直せます: {command}",
+    },
+    "cli.account.add.next": {
+        "en": (
+            "Restart the proxy to show the account's name on the dashboard. "
+            "`claude-spillway account list` shows the accounts and which one this directory gets."
+        ),
+        "ja": (
+            "ダッシュボードにアカウント名を出すには、プロキシを再起動してください。"
+            "`claude-spillway account list` で、アカウントの一覧と、このディレクトリで選ばれるアカウントを確認できます。"
+        ),
+    },
+    "cli.account.list.help": {
+        "en": "List the configured accounts, their quota, and the one this directory would use",
+        "ja": "設定されたアカウントと残量、このディレクトリで選ばれるアカウントを表示する",
+    },
+    "cli.account.pin.help": {
+        "en": "Always use the named account for sessions started in a directory (and below it)",
+        "ja": "ディレクトリ(とその配下)で始めるセッションに、常に指定のアカウントを使う",
+    },
+    "cli.account.pin.name": {
+        "en": "Account name, as in the config's accounts.profiles",
+        "ja": "アカウント名(設定の accounts.profiles の name)",
+    },
+    "cli.account.pin.once": {
+        "en": "Apply to the next session only, then forget the pin",
+        "ja": "次に始める1セッションだけに適用し、その後は固定を外す",
+    },
+    "cli.account.unpin.help": {
+        "en": "Remove the pin on a directory",
+        "ja": "ディレクトリへの固定を外す",
+    },
+    "cli.account.path": {
+        "en": "Directory to act on (default: the current directory)",
+        "ja": "対象のディレクトリ(デフォルト: 現在のディレクトリ)",
+    },
+    "cli.account.not_configured": {
+        "en": "No accounts are configured. Add an `accounts.profiles` section to the config.",
+        "ja": "アカウントが設定されていません。設定に `accounts.profiles` を追加してください。",
+    },
+    "cli.account.unknown": {
+        "en": "Unknown account {name!r} (configured: {known})",
+        "ja": "アカウント {name!r} は設定にありません(設定済み: {known})",
+    },
+    "cli.account.pinned": {
+        "en": "Sessions started in {path} now use the account {name!r}.",
+        "ja": "{path} で始めるセッションは、アカウント {name!r} を使います。",
+    },
+    "cli.account.pinned_once": {
+        "en": "The next session started in {path} uses the account {name!r}.",
+        "ja": "{path} で次に始めるセッションだけ、アカウント {name!r} を使います。",
+    },
+    "cli.account.pin_saved": {
+        "en": "Pins are kept in {path}, not in the config file; `claude-spillway account list` shows them.",
+        "ja": "固定は設定ファイルではなく {path} に保存されます。`claude-spillway account list` で確認できます。",
+    },
+    "cli.account.pin_mark": {"en": "pinned", "ja": "固定"},
+    "cli.account.pin_once": {"en": "pinned, next session only", "ja": "固定・次の1回のみ"},
+    "cli.account.pin_orphan": {
+        "en": "{path} is pinned to {name!r}, which is not in the config. Remove it with `claude-spillway account unpin --path {path}`.",
+        "ja": "{path} はアカウント {name!r} に固定されていますが、設定にありません。`claude-spillway account unpin --path {path}` で外してください。",
+    },
+    "cli.account.unpinned": {
+        "en": "Removed the pin on {path}.",
+        "ja": "{path} への固定を外しました。",
+    },
+    "cli.account.no_pin": {
+        "en": "There is no pin on {path}.",
+        "ja": "{path} には固定がありません。",
+    },
+    "cli.account.proxy_unreachable": {
+        "en": "The proxy could not be reached, so quota is unknown.",
+        "ja": "プロキシに接続できないため、残量は分かりません。",
+    },
+    "cli.account.unknown_org": {"en": "not found", "ja": "不明"},
+    "cli.account.list.title": {"en": "Claude accounts", "ja": "Claudeアカウント"},
+    "cli.account.col.name": {"en": "name", "ja": "名前"},
+    "cli.account.col.config_dir": {"en": "config dir", "ja": "設定ディレクトリ"},
+    "cli.account.col.organization": {"en": "organization", "ja": "組織"},
+    "cli.account.col.remaining": {"en": "remaining", "ja": "残量"},
+    "cli.account.col.projects": {"en": "projects / pins", "ja": "プロジェクト・固定"},
+    "cli.account.list.choice": {
+        "en": "A session started in {path} would use: {name} ({reason})",
+        "ja": "{path} で始めるセッションが使うアカウント: {name} ({reason})",
+    },
+    "cli.account.reason.not_configured": {"en": "no accounts configured", "ja": "アカウント未設定"},
+    "cli.account.reason.env": {
+        "en": "CLAUDE_SPILLWAY_ACCOUNT is set",
+        "ja": "CLAUDE_SPILLWAY_ACCOUNT の指定",
+    },
+    "cli.account.reason.config_dir_set": {
+        "en": "CLAUDE_CONFIG_DIR is already set and is left as is",
+        "ja": "CLAUDE_CONFIG_DIR が設定済みのため、そのまま使う",
+    },
+    "cli.account.reason.pin": {"en": "pinned", "ja": "固定"},
+    "cli.account.reason.project": {
+        "en": "a projects entry in the config",
+        "ja": "設定の projects に一致",
+    },
+    "cli.account.reason.first": {"en": "the first profile", "ja": "先頭のプロファイル"},
+    "cli.account.reason.proxy_unreachable": {
+        "en": "the first profile; quota is unknown",
+        "ja": "先頭のプロファイル(残量が不明のため)",
+    },
+    "cli.account.reason.unseen": {
+        "en": "not seen by the proxy yet, so counted as full",
+        "ja": "プロキシがまだ観測していないため、満タンとみなす",
+    },
+    "cli.account.reason.most_remaining": {
+        "en": "the most quota left",
+        "ja": "残量が最も多い",
+    },
     # --- ollama-login -------------------------------------------------------
     # argparse のヘルプ文言は % を %% とエスケープする必要がある(ここでは未使用)。
     # argparse help strings would need %% for a literal percent (none used here).

@@ -74,6 +74,53 @@ Claude Code sessions signed in to different Claude accounts can share one claude
 - The dashboard and the TUI show one Anthropic card (table) per account, only when there are two or more. `/_spillway/status` lists every account under `accounts`; the top-level `mode` / `anthropic` are those of the account used most recently.
 - Credentials are still only held in memory, never stored. An account that has been idle stops being refreshed once its stashed token expires, and resumes with its next request.
 
+#### Choosing the account a new session starts under
+
+The proxy never swaps the credential on a request. What can be chosen is which account a *new* session starts under, and that is the job of the launcher, `claude-spillway-launch`. It sets `CLAUDE_CONFIG_DIR` and runs Claude Code - it does not touch a credential, and a session never changes account midway.
+
+1. Add the account.
+
+   ```sh
+   claude-spillway account add team            # config directory: ~/.claude-profiles/team
+   claude-spillway account add team ~/somewhere/team   # or name the place
+   ```
+
+   The command:
+   - creates the config directory and shares `projects`, `plugins`, `CLAUDE.md`, `settings.json` and `settings.local.json` with the main config directory (`~/.claude`) by symlink (`--no-share` skips this; the sign-in is never shared)
+   - adds the account to `accounts.profiles` in the config file, keeping its comments and leaving the previous content in `config.yaml.spillway-bak-<timestamp>`. The first time, the account already in use is registered too, first, under the name `default`
+   - then starts `claude auth login` for that config directory (`--no-login` skips this). Claude Code stores the sign-in inside the profile itself; claude-spillway never receives it
+
+2. Tie projects to an account in the config if you want to (see [config.example.yaml](config.example.yaml)). The first profile is the one preferred while quota is close.
+
+   ```yaml
+   accounts:
+     profiles:
+       - name: default
+         config_dir: ~/.claude
+       - name: team
+         config_dir: ~/.claude-profiles/team
+         projects:            # sessions under here always use team
+           - ~/work/acme/*
+   ```
+
+3. Start Claude Code through the launcher.
+   - Terminal: `alias claude='claude-spillway-launch claude'`
+   - VS Code extension: set `claudeCode.claudeProcessWrapper` in the user settings to the full path of `claude-spillway-launch` (it cannot be set per workspace)
+
+The account is decided in this order:
+
+| # | Decided by | Use |
+|---|---|---|
+| 1 | The `CLAUDE_SPILLWAY_ACCOUNT=<name>` environment variable | Name the account for one session |
+| 2 | `claude-spillway account pin <name> [--path DIR] [--once]` | Pin a directory and everything below it; `--once` covers the next session only |
+| 3 | `projects` in the config | Tie a project to an account |
+| 4 | The account with the most quota left | When none of the above applies |
+
+- An existing `CLAUDE_CONFIG_DIR` is left as it is.
+- When the chosen profile is signed in, the launcher leaves `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` out of the launch. They outrank a profile's sign-in, so left in place every profile would run as the same account.
+- In step 4 an earlier profile is still chosen while it is within `prefer_margin_pct` (10 points by default) of the best one, and an account the proxy has not seen yet counts as full.
+- `claude-spillway account list` shows each account's headroom and the account the current directory would get. Decisions are logged to `~/.local/share/claude-spillway/launch.log`.
+
 ### Why only `/v1/messages` fails over
 
 Only the actual inference call (`POST /v1/messages`) is subject to

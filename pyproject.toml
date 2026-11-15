@@ -47,6 +47,9 @@ Funding = "https://buymeacoffee.com/akivajp"
 
 [project.scripts]
 claude-spillway = "claude_spillway:main"
+# Claude Codeの手前に置く起動ラッパー。アカウントを選んで CLAUDE_CONFIG_DIR を設定する。
+# Launcher that sits in front of Claude Code: picks an account, sets CLAUDE_CONFIG_DIR.
+claude-spillway-launch = "claude_spillway.profiles:launch_main"
 
 [build-system]
 requires = ["uv_build>=0.9.17,<0.10.0"]

@@ -81,6 +81,32 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     login.add_argument("--profile-dir", type=Path, default=None, help=t("cli.login.profile_dir"))
     login.add_argument("--session-file", type=Path, default=None, help=t("cli.login.session_file"))
 
+    # 複数のClaudeアカウントの使い分け。実際に切り替えるのは起動ラッパー
+    # (claude-spillway-launch)で、ここはその判断の確認と、ディレクトリ単位の固定を扱う。
+    # Using several Claude accounts. The switching itself is done by the
+    # launcher (claude-spillway-launch); this shows what it would decide and
+    # manages the per-directory pins.
+    account = subparsers.add_parser("account", help=t("cli.account.help"))
+    account_commands = account.add_subparsers(dest="account_command", required=True)
+    account_list = account_commands.add_parser("list", help=t("cli.account.list.help"))
+    account_list.add_argument("-c", "--config", type=Path, default=None, help=t("cli.login.config"))
+    account_list.add_argument("--path", type=Path, default=None, help=t("cli.account.path"))
+    account_pin = account_commands.add_parser("pin", help=t("cli.account.pin.help"))
+    account_pin.add_argument("name", help=t("cli.account.pin.name"))
+    account_pin.add_argument("-c", "--config", type=Path, default=None, help=t("cli.login.config"))
+    account_pin.add_argument("--path", type=Path, default=None, help=t("cli.account.path"))
+    account_pin.add_argument("--once", action="store_true", help=t("cli.account.pin.once"))
+    # ``append`` も受け付ける(どちらの語でも思い出せるように)。
+    # ``append`` is accepted too, whichever word comes to mind.
+    account_add = account_commands.add_parser("add", aliases=["append"], help=t("cli.account.add.help"))
+    account_add.add_argument("name", help=t("cli.account.add.name"))
+    account_add.add_argument("config_dir", nargs="?", type=Path, default=None, help=t("cli.account.add.config_dir"))
+    account_add.add_argument("-c", "--config", type=Path, default=None, help=t("cli.login.config"))
+    account_add.add_argument("--no-share", action="store_true", help=t("cli.account.add.no_share"))
+    account_add.add_argument("--no-login", action="store_true", help=t("cli.account.add.no_login"))
+    account_unpin = account_commands.add_parser("unpin", help=t("cli.account.unpin.help"))
+    account_unpin.add_argument("--path", type=Path, default=None, help=t("cli.account.path"))
+
     return parser
 
 
@@ -455,6 +481,231 @@ def _run_ollama_login(args: argparse.Namespace) -> None:
     raise SystemExit(code)
 
 
+def _run_account_add(args: argparse.Namespace) -> None:
+    """``claude-spillway account add``: create a profile, register it, sign in.
+
+    The sign-in itself is Claude Code's: this only starts ``claude auth login``
+    with ``CLAUDE_CONFIG_DIR`` pointing at the new profile, so the token is
+    written there by Claude Code and never passes through this tool.
+
+    ``claude-spillway account add``: プロファイルを作り、設定に登録し、サインインする。
+    サインインそのものはClaude Codeが行う。ここでは ``CLAUDE_CONFIG_DIR`` を新しい
+    プロファイルに向けて ``claude auth login`` を起動するだけで、トークンは
+    Claude Codeがそこへ書き込み、このツールを経由しない。
+    """
+    import os
+    import shutil
+    import subprocess
+
+    from . import profiles
+    from .config import CONFIG_FILE_NAME, user_config_dir
+
+    name: str = args.name
+    if not profiles.valid_account_name(name):
+        console.print(f"[red]{t('cli.account.add.bad_name', name=name)}[/red]")
+        raise SystemExit(2)
+
+    # 設定ファイルが無ければ、OS標準の場所に新しく作る。
+    # Without a config file, a new one is started in the OS-standard place.
+    config_path = resolve_config_path(args.config) or (user_config_dir() / CONFIG_FILE_NAME)
+    settings = Settings.load(config_path)
+    existing = settings.accounts.profiles
+
+    profile_dir = (
+        args.config_dir or Path(profiles.DEFAULT_PROFILES_ROOT) / name
+    ).expanduser().resolve()
+    main_dir = profiles.expand_dir(
+        existing[0].config_dir if existing else profiles.DEFAULT_MAIN_CONFIG_DIR
+    ).resolve()
+
+    if any(profile.name == name for profile in existing):
+        console.print(f"[red]{t('cli.account.add.exists', name=name)}[/red]")
+        raise SystemExit(2)
+    for profile in existing:
+        if profiles.expand_dir(profile.config_dir).resolve() == profile_dir:
+            console.print(
+                f"[red]{t('cli.account.add.dir_in_use', path=profile_dir, name=profile.name)}[/red]"
+            )
+            raise SystemExit(2)
+
+    entries: list[tuple[str, str]] = []
+    if not existing and profile_dir != main_dir:
+        # 初めての登録: いま使っているアカウント(Claude Codeの既定の設定
+        # ディレクトリ)を先頭に書く。先頭が優先されるプロファイルになる。
+        # First registration: the account already in use (Claude Code's default
+        # config directory) goes first, which makes it the preferred profile.
+        if name == profiles.DEFAULT_MAIN_NAME:
+            console.print(f"[red]{t('cli.account.add.reserved', name=name)}[/red]")
+            raise SystemExit(2)
+        entries.append((profiles.DEFAULT_MAIN_NAME, profiles.DEFAULT_MAIN_CONFIG_DIR))
+    entries.append((name, profiles.abbreviate_home(profile_dir)))
+
+    # 先に設定ファイルの編集結果を作る。ここで失敗すれば、何も作らずに終われる。
+    # Work out the edited config first: if that fails, nothing has been created.
+    original = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    try:
+        new_text = profiles.add_profiles_to_config_text(original, entries)
+    except profiles.ConfigEditError as exc:
+        console.print(f"[red]{t('cli.account.add.config_failed', path=config_path, error=exc)}[/red]")
+        raise SystemExit(1) from exc
+
+    profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    console.print(t("cli.account.add.dir_ready", path=profile_dir))
+
+    if not args.no_share and profile_dir != main_dir:
+        try:
+            linked, left_alone = profiles.share_with_main(profile_dir, main_dir)
+        except OSError as exc:
+            # シンボリックリンクを作れない環境(権限の無いWindows等)。共有なしで続ける。
+            # Symlinks unavailable (Windows without the privilege, ...): carry on unshared.
+            console.print(f"[yellow]{t('cli.account.add.share_failed', error=exc)}[/yellow]")
+        else:
+            if linked:
+                console.print(t("cli.account.add.shared", entries=", ".join(linked), path=main_dir))
+            if left_alone:
+                console.print(f"[dim]{t('cli.account.add.kept', entries=', '.join(left_alone))}[/dim]")
+
+    backup = profiles.write_config_with_backup(config_path, new_text)
+    console.print(
+        t("cli.account.add.config_written", path=config_path, names=", ".join(n for n, _ in entries))
+    )
+    if backup is not None:
+        console.print(f"[dim]{t('cli.models.picker.backup', path=backup)}[/dim]")
+
+    login_command = f"{profiles.CONFIG_DIR_ENV_VAR}={profiles.abbreviate_home(profile_dir)} claude auth login"
+    claude = shutil.which("claude")
+    if args.no_login or claude is None:
+        console.print(t("cli.account.add.login_later", command=login_command))
+    else:
+        # サインインはClaude Code自身に任せる。トークンはClaude Codeがプロファイルへ保存する。
+        # Sign-in is left to Claude Code, which stores the token in the profile itself.
+        console.print(t("cli.account.add.login_now", name=name))
+        code = subprocess.call(
+            [claude, "auth", "login"],
+            env={**os.environ, profiles.CONFIG_DIR_ENV_VAR: str(profile_dir)},
+        )
+        if code != 0:
+            console.print(f"[yellow]{t('cli.account.add.login_failed', command=login_command)}[/yellow]")
+    console.print(t("cli.account.add.next"))
+
+
+def _run_account(args: argparse.Namespace) -> None:
+    """``claude-spillway account``: show or pin the account a directory uses.
+
+    ``claude-spillway account``: ディレクトリが使うアカウントの確認と固定。
+    """
+    import os
+
+    from rich.table import Table
+
+    from . import profiles
+
+    if args.account_command in ("add", "append"):
+        _run_account_add(args)
+        return
+
+    directory = (args.path or Path.cwd()).expanduser().resolve()
+
+    if args.account_command == "unpin":
+        removed = profiles.clear_pin(directory)
+        console.print(t("cli.account.unpinned" if removed else "cli.account.no_pin", path=directory))
+        return
+
+    settings = _load_settings(args.config)
+    accounts = settings.accounts
+    if not accounts.profiles:
+        console.print(f"[yellow]{t('cli.account.not_configured')}[/yellow]")
+        raise SystemExit(1)
+
+    if args.account_command == "pin":
+        if args.name not in {profile.name for profile in accounts.profiles}:
+            known = ", ".join(profile.name for profile in accounts.profiles)
+            console.print(f"[red]{t('cli.account.unknown', name=args.name, known=known)}[/red]")
+            raise SystemExit(2)
+        profiles.set_pin(directory, args.name, once=args.once)
+        key = "cli.account.pinned_once" if args.once else "cli.account.pinned"
+        console.print(t(key, path=directory, name=args.name))
+        console.print(f"[dim]{t('cli.account.pin_saved', path=profiles.pins_path())}[/dim]")
+        return
+
+    # list: 各プロファイルの残量と、このディレクトリで選ばれるアカウントを表示する。
+    # list: each profile's headroom, and the account this directory would get.
+    status = profiles.fetch_status(settings)
+    tracked = [item for item in (status or {}).get("accounts") or [] if isinstance(item, dict)]
+    if status is None:
+        console.print(f"[yellow]{t('cli.account.proxy_unreachable')}[/yellow]")
+    pins = profiles.load_pins()
+    try:
+        choice = profiles.choose_account(accounts, directory, os.environ, status, pins)
+    except profiles.UnknownAccountError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise SystemExit(2) from exc
+
+    table = Table(title=t("cli.account.list.title"))
+    table.add_column(t("cli.account.col.name"))
+    # 長いパスは省略せず折り返す / long paths wrap rather than get cut
+    table.add_column(t("cli.account.col.config_dir"), overflow="fold")
+    table.add_column(t("cli.account.col.organization"))
+    table.add_column(t("cli.account.col.remaining"), justify="right")
+    # 長いパスは省略せず折り返す / long paths wrap rather than get cut
+    table.add_column(t("cli.account.col.projects"), overflow="fold")
+    for profile in accounts.profiles:
+        _, organization_id = profiles.profile_identity(profile)
+        account = profiles.match_tracked_account(profile, tracked)
+        remaining = (
+            profiles.effective_remaining(account.get("anthropic") or {}) if account else None
+        )
+        chosen = choice.profile is not None and choice.profile.name == profile.name
+        table.add_row(
+            f"[bold green]{profile.name} *[/bold green]" if chosen else profile.name,
+            profile.config_dir,
+            # 組織IDは先頭だけを示す(照合できているかの確認用)。
+            # Only the head of the organization ID: enough to see it was found.
+            f"{organization_id[:8]}…" if organization_id else f"[red]{t('cli.account.unknown_org')}[/red]",
+            "-" if remaining is None else f"{remaining * 100:.0f}%",
+            # 設定の projects と、account pin による固定の両方を並べる。どちらも
+            # 「このディレクトリはこのアカウント」という紐づけだからである。
+            # Both the config's projects and the pins made with account pin:
+            # each ties a directory to this account.
+            "\n".join(
+                [
+                    *profile.projects,
+                    *(
+                        f"{profiles.abbreviate_home(Path(pinned_dir))} "
+                        f"[dim]({t('cli.account.pin_once' if pin.get('once') else 'cli.account.pin_mark')})[/dim]"
+                        for pinned_dir, pin in pins.items()
+                        if pin["account"] == profile.name
+                    ),
+                ]
+            )
+            or "-",
+        )
+    console.print(table)
+    # 設定に無いアカウントを指す固定は、起動時にエラーになる。黙って隠さず知らせる。
+    # A pin naming an account the config no longer has fails at launch; say so.
+    known_names = {profile.name for profile in accounts.profiles}
+    for pinned_dir, pin in pins.items():
+        if pin["account"] not in known_names:
+            console.print(
+                f"[yellow]{t('cli.account.pin_orphan', path=pinned_dir, name=pin['account'])}[/yellow]"
+            )
+    name = choice.profile.name if choice.profile is not None else "-"
+    reason = choice.reason
+    if (
+        reason == "most_remaining"
+        and choice.remaining is not None
+        and choice.remaining.get(name) is None
+    ):
+        # プロキシがまだ見ていないアカウントは満タンとみなして選んでいる。
+        # 「残量が最も多い」と言い切らず、その旨を示す。
+        # Chosen because an account the proxy has not seen counts as full;
+        # say that rather than claim it has the most left.
+        reason = "unseen"
+    console.print(
+        t("cli.account.list.choice", path=directory, name=name, reason=t(f"cli.account.reason.{reason}"))
+    )
+
+
 def main() -> None:
     parser = _build_arg_parser()
     args = parser.parse_args()
@@ -467,6 +718,8 @@ def main() -> None:
         _run_monitor(args)
     elif args.command == "ollama-login":
         _run_ollama_login(args)
+    elif args.command == "account":
+        _run_account(args)
 
 
 if __name__ == "__main__":

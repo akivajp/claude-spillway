@@ -38,6 +38,53 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 - ダッシュボードとTUIは、アカウントが2つ以上あるときだけ、Anthropicのカード(表)をアカウントごとに並べます。`/_spillway/status` の `accounts` に全アカウントの内訳が入り、最上位の `mode` / `anthropic` は直近に使われたアカウントの値です。
 - 認証情報は、これまでどおりメモリ上に控えるだけで保存しません。しばらく使われていないアカウントは、控えたトークンが失効した時点で残量の更新が止まり、次のリクエストで再開します。
 
+#### 新しいセッションを始めるアカウントを選ぶ
+
+プロキシはリクエストの認証情報を差し替えません。選べるのは「新しいセッションをどのアカウントで始めるか」で、これは起動ラッパー `claude-spillway-launch` が行います。ラッパーは `CLAUDE_CONFIG_DIR` を設定してClaude Codeを起動するだけで、認証情報には触れません。セッションの途中でアカウントが変わることはありません。
+
+1. アカウントを追加します。
+
+   ```sh
+   claude-spillway account add team            # 設定ディレクトリは ~/.claude-profiles/team
+   claude-spillway account add team ~/somewhere/team   # 場所を指定する場合
+   ```
+
+   このコマンドは次を行います。
+   - 設定ディレクトリを作り、メインの設定ディレクトリ(`~/.claude`)から `projects`・`plugins`・`CLAUDE.md`・`settings.json`・`settings.local.json` をシンボリックリンクで共有する(`--no-share` で省略。サインイン情報は共有しません)
+   - 設定ファイルの `accounts.profiles` に追記する(コメントは保たれ、書き換え前の内容は `config.yaml.spillway-bak-<日時>` に残ります)。初回は、いま使っているアカウントも `default` という名前で先頭に登録します
+   - 続けて `claude auth login` をその設定ディレクトリ向けに起動する(`--no-login` で省略)。サインイン情報はClaude Code自身がプロファイル内に保存し、claude-spillwayは受け取りません
+
+2. 必要なら、設定ファイルでプロジェクトを紐づけます([config.example.yaml](config.example.yaml)参照)。先頭のプロファイルが、残量に大差が無いときに優先されるアカウントです。
+
+   ```yaml
+   accounts:
+     profiles:
+       - name: default
+         config_dir: ~/.claude
+       - name: team
+         config_dir: ~/.claude-profiles/team
+         projects:            # この配下のセッションは常に team
+           - ~/work/acme/*
+   ```
+
+3. Claude Codeをラッパー経由で起動します。
+   - ターミナル: `alias claude='claude-spillway-launch claude'`
+   - VS Code拡張機能: ユーザー設定の `claudeCode.claudeProcessWrapper` に `claude-spillway-launch` のフルパスを指定(ワークスペース設定には書けない項目です)
+
+アカウントは次の順で決まります。
+
+| 順 | 決め方 | 用途 |
+|---|---|---|
+| 1 | 環境変数 `CLAUDE_SPILLWAY_ACCOUNT=<名前>` | そのセッションだけ指定する |
+| 2 | `claude-spillway account pin <名前> [--path DIR] [--once]` | ディレクトリ(配下を含む)を固定する。`--once` は次の1セッションだけ |
+| 3 | 設定の `projects` | プロジェクトをアカウントに紐づける |
+| 4 | 残量が最も多いアカウント | 上のどれにも該当しない場合 |
+
+- `CLAUDE_CONFIG_DIR` が既に設定されていれば、ラッパーは上書きしません。
+- 選んだプロファイルがサインイン済みの場合、ラッパーは環境変数 `CLAUDE_CODE_OAUTH_TOKEN`・`ANTHROPIC_AUTH_TOKEN`・`ANTHROPIC_API_KEY` を外して起動します。これらはプロファイルのサインインより優先されるため、残したままだと、どのプロファイルを選んでも同じアカウントで動いてしまいます。
+- 4では、最良のアカウントとの差が `prefer_margin_pct`(既定10ポイント)以内なら、先に書いたプロファイルを選びます。プロキシがまだ見ていないアカウントは満タンとして扱います。
+- `claude-spillway account list` で、各アカウントの残量と、現在のディレクトリで選ばれるアカウントを確認できます。判断の履歴は `~/.local/share/claude-spillway/launch.log` に残ります。
+
 ### なぜ`/v1/messages`だけをフェイルオーバー対象にしているか
 
 フェイルオーバーの対象は実際の推論呼び出し(`POST /v1/messages`)のみです。`/v1/messages/count_tokens`やモデル一覧取得等の補助エンドポイントは、常にAnthropicへ転送され、Ollamaには一切送られません。これは意図的な設計です。Ollama Cloudの Anthropic互換シムは、未対応のエンドポイントへのリクエストを受けるとハングし、サーバーが再起動してしまうという既知の問題があり([ollama/ollama#13949](https://github.com/ollama/ollama/issues/13949))、トークン数が取れない程度では済まない影響が出るためです。

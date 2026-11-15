@@ -20,6 +20,7 @@ from .backends import ProxyBackends, to_streaming_response
 from .config import Settings
 from .i18n import get_language, negotiate_language, set_language, supported_languages, t
 from .models import DirectModelRegistry
+from .profiles import profile_names_by_account
 from .quota import (
     OLLAMA_PAYMENT_RETRY_SECONDS,
     BackendMode,
@@ -50,6 +51,11 @@ _FAILOVER_PATH = "v1/messages"
 _COUNT_TOKENS_PATH = "v1/messages/count_tokens"
 
 _STARTED_AT = time.time()
+
+#: How long the profile names matched to tracked accounts are reused.
+#: 追跡中のアカウントに対応付けたプロファイル名を使い回す時間(秒)。
+_PROFILE_NAMES_TTL_SECONDS = 60.0
+
 #: Labels the dashboard needs, mapped onto the keys its JavaScript reads.
 #: Most are shared with the TUI so the two views cannot drift in wording.
 #:
@@ -240,8 +246,12 @@ def _account_status(account: Account, label: str) -> dict[str, object]:
     tracker = account.tracker
     return {
         "id": account.id,
-        # 表示用の短い名前 / a short name for display
+        # 表示用の短い名前。設定の accounts に対応するプロファイルがあれば、
+        # 呼び出し側でその名前に差し替えられる(name も併せて入る)。
+        # A short name for display. When a profile in the config's accounts
+        # matches, the caller replaces it with that profile's name (and sets name).
         "label": label,
+        "name": None,
         "account_uuid": account.account_uuid,
         "organization_id": account.organization_id,
         "mode": tracker.mode.value,
@@ -327,6 +337,23 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
     app.state.direct_models = direct_models
     app.state.settings = settings
 
+    # プロファイルの識別子はファイルから読むため、ステータスの取得のたびには読まず、
+    # 追跡中のアカウントの顔ぶれが変わるか、一定時間が経ったときだけ読み直す。
+    # Profile identities come from files, so they are not re-read on every
+    # status poll: only when the set of tracked accounts changes, or after a while.
+    names_cache: dict[str, object] = {"key": None, "at": 0.0, "names": {}}
+
+    def _profile_names(tracked: list[dict[str, object]]) -> dict[str, str]:
+        if not settings.accounts.profiles or not tracked:
+            return {}
+        key = tuple(item["id"] for item in tracked)
+        now = time.time()
+        if names_cache["key"] != key or now - float(names_cache["at"]) > _PROFILE_NAMES_TTL_SECONDS:  # type: ignore[arg-type]
+            names_cache.update(
+                key=key, at=now, names=profile_names_by_account(settings.accounts, tracked)
+            )
+        return names_cache["names"]  # type: ignore[return-value]
+
     @app.get("/_spillway/status")
     async def status() -> JSONResponse:
         """Monitoring endpoint (used by the TUI) reporting mode and quota readings.
@@ -348,6 +375,12 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
             for account in accounts.accounts
             if account.identified
         ]
+        # 設定でアカウントに名前が付いていれば、識別子の断片の代わりにそれを表示する。
+        # Where the config names an account, show that instead of an identifier's head.
+        for account_id, name in _profile_names(tracked).items():
+            for item in tracked:
+                if item["id"] == account_id:
+                    item["name"] = item["label"] = name
         return JSONResponse(
             {
                 "mode": tracker.mode.value,

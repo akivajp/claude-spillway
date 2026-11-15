@@ -468,6 +468,62 @@ class ModelMappingConfig(BaseModel):
         return self.default
 
 
+class AccountProfile(BaseModel):
+    """One Claude account the launcher may start Claude Code under.
+
+    起動ラッパーがClaude Codeを起動する際に選べる、1つのClaudeアカウント。
+    """
+
+    #: Name shown in the dashboard and used to refer to the account.
+    #: ダッシュボードに表示し、アカウントの指定にも使う名前。
+    name: str
+    #: The account's Claude Code config directory (``CLAUDE_CONFIG_DIR``), i.e.
+    #: where that account is signed in. ``~`` is expanded.
+    #: このアカウントのClaude Code設定ディレクトリ(``CLAUDE_CONFIG_DIR``)。
+    #: そのアカウントでサインインしてある場所を指す。``~`` は展開される。
+    config_dir: str
+    #: Organization the account is billed to, used to match it against the
+    #: accounts the proxy has seen. Read from ``config_dir`` when omitted;
+    #: needed only where that fails (credentials kept in the OS keychain).
+    #: アカウントが計上される組織。プロキシが見たアカウントとの照合に使う。
+    #: 省略時は ``config_dir`` から読む。読めない環境(認証情報をOSの
+    #: キーチェーンに置く場合)でのみ指定が必要。
+    organization_id: str | None = None
+    #: The account's UUID, to tell apart two accounts in the same organization.
+    #: アカウントのUUID。同じ組織内の2つのアカウントを区別する場合に指定する。
+    account_uuid: str | None = None
+    #: Directories (fnmatch globs, ``~`` expanded) whose sessions always use
+    #: this account. A directory matches when it or any parent matches.
+    #: 常にこのアカウントを使うディレクトリ(fnmatchのグロブ、``~`` は展開)。
+    #: そのディレクトリ自身か、いずれかの親が一致すれば該当する。
+    projects: list[str] = Field(default_factory=list)
+
+
+class AccountsConfig(BaseModel):
+    """The Claude accounts ``claude-spillway-launch`` chooses between.
+
+    Empty by default, in which case the launcher changes nothing.
+
+    ``claude-spillway-launch`` が選択肢とするClaudeアカウント。
+    既定では空で、その場合ラッパーは何も変えない。
+    """
+
+    profiles: list[AccountProfile] = Field(default_factory=list)
+    #: How to choose when nothing pins the session to an account.
+    #: most_remaining = the account with the most quota left; first = always
+    #: the first profile.
+    #: どのアカウントにも固定されていないセッションの選び方。
+    #: most_remaining = 残量が最も多いアカウント。first = 常に先頭のプロファイル。
+    selection: str = "most_remaining"
+    #: With most_remaining, an earlier profile is still preferred while it is
+    #: within this many points of the best one - so the list order is the
+    #: preference, and small differences do not scatter sessions.
+    #: most_remaining のとき、最良のアカウントとの差がこのポイント以内なら、
+    #: 先に書いたプロファイルを選ぶ。並び順が優先順位になり、わずかな差で
+    #: セッションが散らばらない。
+    prefer_margin_pct: float = 10.0
+
+
 class Settings(BaseModel):
     listen: ListenConfig = Field(default_factory=ListenConfig)
     anthropic: AnthropicConfig = Field(default_factory=AnthropicConfig)
@@ -476,6 +532,7 @@ class Settings(BaseModel):
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     model_mapping: ModelMappingConfig = Field(default_factory=ModelMappingConfig)
     direct_models: DirectModelsConfig = Field(default_factory=DirectModelsConfig)
+    accounts: AccountsConfig = Field(default_factory=AccountsConfig)
     log_level: str = "INFO"
 
     @classmethod
