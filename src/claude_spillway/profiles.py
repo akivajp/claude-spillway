@@ -920,6 +920,21 @@ def prepare_environment(
     return launch_env, choice
 
 
+def _run_command(command: list[str], env: dict[str, str]) -> None:
+    """Hand over to ``command``: replace this process, or on Windows run it as a child.
+
+    Raises :class:`OSError` when the command cannot be started.
+
+    ``command`` に処理を引き渡す。このプロセスを置き換えるか、Windowsでは子として実行する。
+    コマンドを起動できなければ :class:`OSError` を送出する。
+    """
+    if os.name == "nt":
+        # Windowsのexecは親へ終了を正しく伝えないため、子として実行して終了コードを返す。
+        # exec on Windows does not hand the exit status back properly; run as a child.
+        sys.exit(subprocess.call(command, env=env))
+    os.execvpe(command[0], command, env)
+
+
 def launch_main(argv: list[str] | None = None) -> None:
     """Entry point of ``claude-spillway-launch``.
 
@@ -955,12 +970,8 @@ def launch_main(argv: list[str] | None = None) -> None:
         detail += " dropped_env=" + ",".join(choice.dropped_env)
     _log_decision(f"cwd={directory} account={name} reason={choice.reason}{detail}")
 
-    if os.name == "nt":
-        # Windowsのexecは親へ終了を正しく伝えないため、子として実行して終了コードを返す。
-        # exec on Windows does not hand the exit status back properly; run as a child.
-        sys.exit(subprocess.call(command, env=launch_env))
     try:
-        os.execvpe(command[0], command, launch_env)
+        _run_command(command, launch_env)
     except OSError as exc:
         print(f"claude-spillway-launch: cannot run {command[0]!r}: {exc}", file=sys.stderr)
         sys.exit(127)

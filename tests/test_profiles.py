@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import httpx
@@ -288,10 +287,14 @@ def test_launcher_runs_the_command_with_the_chosen_config_dir(
     monkeypatch.chdir(tmp_path)
     ran: dict = {}
 
-    def fake_exec(file: str, args: list[str], env: dict[str, str]) -> None:
-        ran.update(file=file, args=args, config_dir=env.get(CONFIG_DIR_ENV_VAR))
+    # 引き渡しの関数ごと差し替える。execを使うかどうかはOSによって違うため
+    # (Windowsでは子プロセスとして実行する)。
+    # Replace the hand-over as a whole: whether it execs depends on the OS
+    # (on Windows the command runs as a child process).
+    def fake_run(command: list[str], env: dict[str, str]) -> None:
+        ran.update(file=command[0], args=command, config_dir=env.get(CONFIG_DIR_ENV_VAR))
 
-    monkeypatch.setattr(os, "execvpe", fake_exec)
+    monkeypatch.setattr(profiles, "_run_command", fake_run)
     profiles.launch_main(["/opt/claude", "--resume", "abc"])
     assert ran == {
         "file": "/opt/claude",
@@ -299,7 +302,7 @@ def test_launcher_runs_the_command_with_the_chosen_config_dir(
         "config_dir": str(tmp_path / "team"),
     }
     # 判断はログに1行残る / the decision is logged
-    log = (profiles.user_data_dir() / profiles.LAUNCH_LOG_FILE_NAME).read_text()
+    log = (profiles.user_data_dir() / profiles.LAUNCH_LOG_FILE_NAME).read_text(encoding="utf-8")
     assert "account=team reason=env" in log
 
 
@@ -313,7 +316,9 @@ def test_launcher_changes_nothing_without_accounts(tmp_path: Path, monkeypatch: 
     monkeypatch.chdir(tmp_path)
     ran: dict = {}
     monkeypatch.setattr(
-        os, "execvpe", lambda file, args, env: ran.update(args=args, has=CONFIG_DIR_ENV_VAR in env)
+        profiles,
+        "_run_command",
+        lambda command, env: ran.update(args=command, has=CONFIG_DIR_ENV_VAR in env),
     )
     profiles.launch_main(["claude"])
     assert ran == {"args": ["claude"], "has": False}
@@ -487,8 +492,13 @@ def test_account_add_creates_registers_and_shares(tmp_path: Path, monkeypatch: p
     home = tmp_path / "home"
     (home / ".claude" / "projects").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    # WindowsではホームディレクトリをUSERPROFILEから決める。
+    # Windows takes the home directory from USERPROFILE.
+    monkeypatch.setenv("USERPROFILE", str(home))
     config = tmp_path / "config.yaml"
-    config.write_text(_COMMENTED_CONFIG)
+    # 日本語を含むので、OSの既定の文字コードに頼らずUTF-8で書く(Windowsの既定はcp1252等)。
+    # It holds Japanese, so write UTF-8 rather than the OS default (cp1252 and the like on Windows).
+    config.write_text(_COMMENTED_CONFIG, encoding="utf-8")
 
     monkeypatch.setattr(
         sys, "argv", ["claude-spillway", "account", "add", "team", "-c", str(config), "--no-login"]
@@ -497,22 +507,22 @@ def test_account_add_creates_registers_and_shares(tmp_path: Path, monkeypatch: p
 
     profile_dir = home / ".claude-profiles" / "team"
     assert (profile_dir / "projects").is_symlink()
-    assert _profile_names(config.read_text()) == [
+    assert _profile_names(config.read_text(encoding="utf-8")) == [
         ("default", "~/.claude"),
         ("team", "~/.claude-profiles/team"),
     ]
-    assert "# 先頭のコメント" in config.read_text()
+    assert "# 先頭のコメント" in config.read_text(encoding="utf-8")
     backups = list(tmp_path.glob("config.yaml.spillway-bak-*"))
-    assert len(backups) == 1 and backups[0].read_text() == _COMMENTED_CONFIG
+    assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == _COMMENTED_CONFIG
 
     # 同じ名前の2回目は断り、設定を変えない / a second add of the same name is refused
-    before = config.read_text()
+    before = config.read_text(encoding="utf-8")
     monkeypatch.setattr(
         sys, "argv", ["claude-spillway", "account", "append", "team", "-c", str(config), "--no-login"]
     )
     with pytest.raises(SystemExit):
         cli.main()
-    assert config.read_text() == before
+    assert config.read_text(encoding="utf-8") == before
 
 
 def test_environment_credentials_give_way_to_a_signed_in_profile(tmp_path: Path) -> None:
