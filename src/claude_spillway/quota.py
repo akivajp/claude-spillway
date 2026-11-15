@@ -654,6 +654,37 @@ OLLAMA_UNAVAILABLE_REASONS = ("not_configured", "no_allocation", "payment_requir
 OLLAMA_PAYMENT_RETRY_SECONDS = 3600.0
 
 
+@dataclass
+class OllamaState:
+    """What is known about Ollama, shared by every account's tracker.
+
+    Anthropic's quota belongs to an account, but the failover target is one
+    Ollama account whatever Claude account a request came from. Each tracker
+    therefore holds a reference to the same instance of this, so a reading or a
+    failure learned through one account is seen by all of them.
+
+    Ollamaについて分かっていること。全アカウントのトラッカーで共有する。
+    Anthropicのquotaはアカウントごとのものだが、フェイルオーバー先のOllamaは、
+    リクエストがどのClaudeアカウントから来ても同じ1つである。そのため各トラッカーは
+    このインスタンスを参照で共有し、あるアカウント経由で得た観測値や失敗を
+    すべてのアカウントが参照できるようにする。
+    """
+
+    #: 直近の使用状況。未取得、または使えないと判定された間は None。
+    #: The latest usage reading; None before one arrives or while unusable.
+    snapshot: OllamaSnapshot | None = None
+    #: 連続失敗を受けて、この時刻まではOllamaを使わない。
+    #: Ollama is off-limits until this time, after a burst of failures.
+    blocked_until: float = 0.0
+    #: Ollamaがそもそも使えない間の理由(:data:`OLLAMA_UNAVAILABLE_REASONS`)と、
+    #: その判定が失効する時刻(``None`` なら別の観測で覆るまで)。
+    #: One of :data:`OLLAMA_UNAVAILABLE_REASONS` while Ollama cannot be used at
+    #: all, with the time the mark lapses (``None`` = until a reading says
+    #: otherwise).
+    unavailable_reason: str | None = None
+    unavailable_until: float | None = None
+
+
 class RoutingPolicy(str, Enum):
     """How to choose between the two backends while neither is critical.
 
@@ -701,6 +732,7 @@ class QuotaTracker:
         ollama_failure_threshold: int = 5,
         reverse_failover_min_5h_pct: float = 10.0,
         reverse_failover_cooldown_seconds: float = 300.0,
+        ollama_state: OllamaState | None = None,
     ) -> None:
         if recovery_threshold_pct <= fallback_threshold_pct:
             raise ValueError(
@@ -720,23 +752,18 @@ class QuotaTracker:
         self._reverse_min_5h = reverse_failover_min_5h_pct / 100.0
         self._reverse_cooldown = reverse_failover_cooldown_seconds
 
+        #: Ollama側の状態。複数アカウントを扱う場合は、全トラッカーで同じ
+        #: インスタンスを共有する(指定が無ければこのトラッカー専用に作る)。
+        #: Ollama's side of the picture. With several accounts every tracker
+        #: shares one instance; without one given, this tracker gets its own.
+        self._ollama = ollama_state if ollama_state is not None else OllamaState()
+
         self.mode: BackendMode = BackendMode.ANTHROPIC
         self.last_snapshot: QuotaSnapshot | None = None
-        self.ollama_snapshot: OllamaSnapshot | None = None
         self.last_switch_at: float = time.time()
         #: Why the current mode was chosen, for the status endpoint and the TUI.
         #: 現在のモードを選んだ理由(status APIとTUIでの表示用)。
         self.last_reason: str = "initial"
-        #: Ollama is off-limits until this time, after a burst of failures.
-        #: 連続失敗を受けて、この時刻まではOllamaを使わない。
-        self._ollama_blocked_until: float = 0.0
-        #: One of :data:`OLLAMA_UNAVAILABLE_REASONS` while Ollama cannot be
-        #: used at all, with the time the mark lapses (``None`` = until a
-        #: reading says otherwise).
-        #: Ollamaがそもそも使えない間の理由(:data:`OLLAMA_UNAVAILABLE_REASONS`)と、
-        #: その判定が失効する時刻(``None`` なら別の観測で覆るまで)。
-        self._ollama_unavailable_reason: str | None = None
-        self._ollama_unavailable_until: float | None = None
         #: True while the latest Anthropic fact is a 429. Rate-limit rejections
         #: carry no utilization headers, so without this flag "no data" would
         #: keep the proxy parked on a backend that refuses every request. The
@@ -750,6 +777,62 @@ class QuotaTracker:
     @property
     def policy(self) -> RoutingPolicy:
         return self._policy
+
+    # ------------------------------------------------------------------
+    # Ollama側の状態は共有オブジェクトに置き、従来の属性名のまま読み書きできる
+    # ようにする(判定ロジックと既存の呼び出し側を変えないため)。
+    # Ollama's state lives in the shared object; the old attribute names keep
+    # working so the decision logic and existing callers stay as they were.
+    # ------------------------------------------------------------------
+
+    @property
+    def ollama_snapshot(self) -> OllamaSnapshot | None:
+        """The latest Ollama reading, shared across accounts.
+
+        直近のOllamaの観測値(全アカウント共有)。
+        """
+        return self._ollama.snapshot
+
+    @ollama_snapshot.setter
+    def ollama_snapshot(self, value: OllamaSnapshot | None) -> None:
+        self._ollama.snapshot = value
+
+    @property
+    def _ollama_blocked_until(self) -> float:
+        return self._ollama.blocked_until
+
+    @_ollama_blocked_until.setter
+    def _ollama_blocked_until(self, value: float) -> None:
+        self._ollama.blocked_until = value
+
+    @property
+    def _ollama_unavailable_reason(self) -> str | None:
+        return self._ollama.unavailable_reason
+
+    @_ollama_unavailable_reason.setter
+    def _ollama_unavailable_reason(self, value: str | None) -> None:
+        self._ollama.unavailable_reason = value
+
+    @property
+    def _ollama_unavailable_until(self) -> float | None:
+        return self._ollama.unavailable_until
+
+    @_ollama_unavailable_until.setter
+    def _ollama_unavailable_until(self, value: float | None) -> None:
+        self._ollama.unavailable_until = value
+
+    def reevaluate(self) -> BackendMode:
+        """Re-decide the backend from what is already known.
+
+        For when the shared Ollama state was changed through another account's
+        tracker: this one has no new reading of its own, but its decision may
+        no longer hold.
+
+        既知の情報だけでバックエンドを再判定する。共有しているOllamaの状態が
+        別アカウントのトラッカー経由で変わった場合に使う。このトラッカー自身に
+        新しい観測は無いが、判定は変わりうるため。
+        """
+        return self._reevaluate()
 
     def observe(self, snapshot: QuotaSnapshot) -> BackendMode:
         """Take in a new Anthropic reading and re-decide the backend.

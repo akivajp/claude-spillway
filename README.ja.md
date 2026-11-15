@@ -30,6 +30,14 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 - claude-spillway自体はAnthropicの認証情報を保持する必要がありません。Claude Codeが送ってくる`Authorization`/`x-api-key`ヘッダーをそのまま横流しするだけです。Ollama Cloud側だけ、設定ファイルにAPIキーが必要です(Ollama側のAnthropic互換エンドポイントは`x-api-key`を受け付けず`Authorization: Bearer`のみ有効なため。[ollama/ollama#16922](https://github.com/ollama/ollama/issues/16922)参照)。
 - バックグラウンドのプローブが、OAuthの使用量エンドポイント(Claude Code自身が`/usage`で参照しているもの)からquotaを読み取ります。**quotaを一切消費せず**、各ウィンドウのリセット時刻も取得できます。残量比率が`recovery_threshold_pct`(デフォルト20%。fallback閾値より意図的に高く設定し、フラッピングを防止)を上回ったら、Anthropicへ切り戻します。このエンドポイントはOAuth専用かつ公開APIではないため、利用できない場合は中継したレスポンスのヘッダーへ、さらにトラフィックが流れないフォールバック中に限り、わずかにquotaを消費する軽量な`/v1/messages`リクエストへとフォールバックします。
 
+### 複数のClaudeアカウントで使う場合
+
+1つのclaude-spillwayに、複数のClaudeアカウントのClaude Codeを向けられます(例: あるウィンドウは個人のサブスクリプション、別のウィンドウはTeamの席)。quotaはアカウントごとのものなので、残量の追跡とフェイルオーバーの判定もアカウントごとに行います。片方のquotaが尽きても、もう片方はAnthropicへ流れ続けます。Ollama Cloudの状態は全アカウントで共通です。
+
+- アカウントは、Claude Codeがリクエスト本文に載せるアカウント識別子(`metadata.user_id` 内の `account_uuid`)と、レスポンスの `anthropic-organization-id`(組織)で見分けます。数時間ごとに更新されるOAuthトークンが変わっても、同じアカウントとして追い続けます。どちらも無い場合は、認証情報ごとに別のアカウントとして扱います。
+- ダッシュボードとTUIは、アカウントが2つ以上あるときだけ、Anthropicのカード(表)をアカウントごとに並べます。`/_spillway/status` の `accounts` に全アカウントの内訳が入り、最上位の `mode` / `anthropic` は直近に使われたアカウントの値です。
+- 認証情報は、これまでどおりメモリ上に控えるだけで保存しません。しばらく使われていないアカウントは、控えたトークンが失効した時点で残量の更新が止まり、次のリクエストで再開します。
+
 ### なぜ`/v1/messages`だけをフェイルオーバー対象にしているか
 
 フェイルオーバーの対象は実際の推論呼び出し(`POST /v1/messages`)のみです。`/v1/messages/count_tokens`やモデル一覧取得等の補助エンドポイントは、常にAnthropicへ転送され、Ollamaには一切送られません。これは意図的な設計です。Ollama Cloudの Anthropic互換シムは、未対応のエンドポイントへのリクエストを受けるとハングし、サーバーが再起動してしまうという既知の問題があり([ollama/ollama#13949](https://github.com/ollama/ollama/issues/13949))、トークン数が取れない程度では済まない影響が出るためです。

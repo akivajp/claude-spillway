@@ -108,6 +108,10 @@ select {
   font-weight: 650;
 }
 .card .sub { color: var(--muted); font-size: .78rem; margin-bottom: .9rem; }
+/* 複数アカウントのときだけ、カードの見出しにアカウント名とモードを添える。
+   With several accounts, a card's heading also carries its name and mode. */
+.card h2 .acct { color: var(--muted); font-weight: 450; font-variant-numeric: tabular-nums; }
+.card h2 .badge { font-size: .68rem; padding: .08rem .45rem; margin-left: .4rem; vertical-align: middle; }
 
 /* --- 残量バー / remaining-quota bars --- */
 .metric { margin-bottom: .9rem; }
@@ -219,16 +223,12 @@ footer code { font-size: .95em; }
     values reads as broken rather than as empty.
   -->
   <div class="grid" id="grid" hidden>
-    <section class="card">
-      <h2>Anthropic</h2>
-      <div class="sub" id="a-source">&nbsp;</div>
-      <div id="a-metrics"></div>
-      <table class="kv">
-        <tr id="a-req-row"><th id="l-requests"></th><td id="a-requests"></td></tr>
-        <tr id="a-tok-row"><th id="l-tokens"></th><td id="a-tokens"></td></tr>
-        <tr><th id="l-observed"></th><td id="a-observed"></td></tr>
-      </table>
-    </section>
+    <!--
+      Anthropicのカードは、Claudeアカウントごとに1枚ずつスクリプトがここへ差し込む
+      (Ollamaのカードの前)。アカウントが1つだけなら従来どおり1枚になる。
+      One Anthropic card per Claude account is inserted here by the script,
+      ahead of the Ollama card. A single account yields a single card, as before.
+    -->
 
     <section class="card" id="o-card">
       <h2>Ollama Cloud</h2>
@@ -384,6 +384,69 @@ function metric(name, ratio, resetAt, estimated, marks) {
   return el;
 }
 
+/** Anthropicのカード1枚ぶんのDOMを作る。multi は複数アカウントを表示中かどうか。
+ *  Build one Anthropic card. `multi` says whether several accounts are shown. */
+function accountCard(account, multi, marks) {
+  const a = account.anthropic || {};
+  const card = document.createElement("section");
+  card.className = "card account";
+
+  const title = document.createElement("h2");
+  title.textContent = "Anthropic";
+  if (multi) {
+    // どのアカウントのカードかを示す短い名前と、そのアカウントのモード。
+    // 完全な識別子はツールチップで見られる。
+    // A short name saying whose card this is, plus that account's mode; the
+    // full identifier is in the tooltip.
+    const name = document.createElement("span");
+    name.className = "acct";
+    name.textContent = " · " + (account.label || "?");
+    name.title = account.id || "";
+    const mode = document.createElement("span");
+    const fallback = account.mode === "fallback";
+    mode.className = "badge " + (fallback ? "fallback" : "anthropic");
+    mode.textContent = fallback ? L.badge_fallback : L.badge_anthropic;
+    mode.title = account.reason || "";
+    title.append(name, mode);
+  }
+
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  // 取得元が未定の間も行の高さを保つため、改行しない空白を入れておく。
+  // A no-break space keeps the line's height while the source is unknown.
+  sub.textContent = a.source ? L["source_" + a.source] || a.source : "\u{a0}";
+
+  const metrics = document.createElement("div");
+  metrics.append(
+    metric(L.window_5h, remaining(a.utilization_5h), a.reset_5h, false, marks),
+    metric(L.window_7d, remaining(a.utilization_7d), a.reset_7d, false, marks),
+  );
+
+  const table = document.createElement("table");
+  table.className = "kv";
+  const addRow = (label, value) => {
+    const tr = document.createElement("tr");
+    const th = document.createElement("th");
+    th.textContent = label;
+    const td = document.createElement("td");
+    td.textContent = value;
+    tr.append(th, td);
+    table.append(tr);
+  };
+  // リクエスト数・トークン数の枠はAPIキー課金のときだけ届くので、あるときだけ出す。
+  // Request and token allowances only arrive under API-key billing.
+  if (a.requests_remaining_ratio !== null && a.requests_remaining_ratio !== undefined) {
+    addRow(L.requests, fmtPct(a.requests_remaining_ratio));
+  }
+  if (a.tokens_remaining_ratio !== null && a.tokens_remaining_ratio !== undefined) {
+    addRow(L.tokens, fmtPct(a.tokens_remaining_ratio));
+  }
+  addRow(L.observed_at, fmtClock(a.observed_at));
+
+  card.append(title, sub, metrics, table);
+  return card;
+}
+
 function setText(id, text) { document.getElementById(id).textContent = text; }
 function setRow(id, visible) { document.getElementById(id).classList.toggle("hide", !visible); }
 
@@ -393,10 +456,25 @@ function render(data) {
   const o = data.ollama || {};
   const th = data.thresholds || {};
 
+  // アカウントごとの内訳。古いサーバーや、まだ何も通っていない間は accounts が
+  // 無い(空)ので、最上位の値を1アカウントぶんとして扱う。
+  // Per-account breakdown. An older server, or one nothing has passed through
+  // yet, has no (or an empty) `accounts`; the top-level values then stand in
+  // as the one account.
+  const accounts = (data.accounts && data.accounts.length)
+    ? data.accounts
+    : [{ mode: data.mode, reason: data.reason, anthropic: a }];
+  const multi = accounts.length > 1;
+
+  // 見出しのバッジ: 1つでもフォールバック中のアカウントがあればそれを知らせる。
+  // 理由はアカウントが1つのときだけ見出しに出す(複数のときは各カードのバッジに持たせる)。
+  // Header badge: fallback if any account is in fallback. The reason is shown
+  // here only for a single account; with several it lives on each card's badge.
+  const anyFallback = accounts.some(account => account.mode === "fallback");
   const badge = document.getElementById("badge");
-  badge.textContent = data.mode === "fallback" ? L.badge_fallback : L.badge_anthropic;
-  badge.className = "badge " + (data.mode === "fallback" ? "fallback" : "anthropic");
-  setText("reason", data.reason ? `(${data.reason})` : "");
+  badge.textContent = anyFallback ? L.badge_fallback : L.badge_anthropic;
+  badge.className = "badge " + (anyFallback ? "fallback" : "anthropic");
+  setText("reason", !multi && accounts[0].reason ? `(${accounts[0].reason})` : "");
 
   // 一度もリクエストが通っていない間は数値が出せない。理由を明示する。
   // Nothing to show until a real request has passed through; say why.
@@ -417,17 +495,14 @@ function render(data) {
     { at: fallbackAt, color: "var(--bad)", title: L.mark_fallback },
     { at: recoveryAt, color: "var(--accent)", title: L.mark_recovery },
   ] : null;
-  const am = document.getElementById("a-metrics");
-  am.replaceChildren(
-    metric(L.window_5h, remaining(a.utilization_5h), a.reset_5h, false, marks),
-    metric(L.window_7d, remaining(a.utilization_7d), a.reset_7d, false, marks),
-  );
-  setText("a-source", a.source ? L["source_" + a.source] || a.source : " ");
-  setRow("a-req-row", a.requests_remaining_ratio !== null && a.requests_remaining_ratio !== undefined);
-  setText("a-requests", fmtPct(a.requests_remaining_ratio ?? null));
-  setRow("a-tok-row", a.tokens_remaining_ratio !== null && a.tokens_remaining_ratio !== undefined);
-  setText("a-tokens", fmtPct(a.tokens_remaining_ratio ?? null));
-  setText("a-observed", fmtClock(a.observed_at));
+  // アカウントごとのカードを作り直し、Ollamaのカードの前に並べる。
+  // Rebuild the per-account cards and place them ahead of the Ollama card.
+  const grid = document.getElementById("grid");
+  for (const old of grid.querySelectorAll(".card.account")) old.remove();
+  const ollamaCard = document.getElementById("o-card");
+  for (const account of accounts) {
+    grid.insertBefore(accountCard(account, multi, marks), ollamaCard);
+  }
 
   // --- Ollama ---
   // 使えない間(未設定・利用枠なし・402)はカードごと隠す。理由はフッターに出す。
@@ -552,8 +627,7 @@ function applyInterval() {
 function fillStatics() {
   const statics = {
     "l-refresh": L.refresh, "o-paused": L.paused,
-    "l-requests": L.requests, "l-tokens": L.tokens,
-    "l-observed": L.observed_at, "l-observed2": L.observed_at,
+    "l-observed2": L.observed_at,
     "l-top-models": L.top_models, "l-relayed": L.relayed,
     "l-consecutive": L.consecutive_failures, "l-last-status": L.last_status,
     "l-last-error": L.last_error, "o-sub": L.ollama_sub,

@@ -66,6 +66,14 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
   traffic — and, only while in fallback where no traffic is flowing, to a
   minimal `/v1/messages` request that does cost a little quota.
 
+### Using it with several Claude accounts
+
+Claude Code sessions signed in to different Claude accounts can share one claude-spillway - a personal subscription in one window and a Team seat in another, say. Quota belongs to an account, so both the tracking and the failover decision are per account: one account running dry leaves the other on Anthropic. The state of Ollama Cloud is common to all of them.
+
+- Accounts are told apart by the identifier Claude Code puts in the request body (`account_uuid` inside `metadata.user_id`) together with the response's `anthropic-organization-id`, so an account stays the same account when its OAuth token is refreshed every few hours. With neither, each credential counts as an account of its own.
+- The dashboard and the TUI show one Anthropic card (table) per account, only when there are two or more. `/_spillway/status` lists every account under `accounts`; the top-level `mode` / `anthropic` are those of the account used most recently.
+- Credentials are still only held in memory, never stored. An account that has been idle stops being refreshed once its stashed token expires, and resumes with its next request.
+
 ### Why only `/v1/messages` fails over
 
 Only the actual inference call (`POST /v1/messages`) is subject to

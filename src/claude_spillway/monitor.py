@@ -100,12 +100,74 @@ def _fmt_session_expiry(ts: float) -> str:
     return f"[yellow]{text}[/yellow]" if days < 14 else text
 
 
-def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | None) -> Group:
-    mode = data.get("mode", "unknown")
-    mode_label = {
+def _fmt_mode(mode: str) -> str:
+    """Render a backend mode with its colour.
+
+    バックエンドのモードを色付きで表示する。
+    """
+    return {
         "anthropic": "[bold green]ANTHROPIC[/bold green]",
         "fallback": "[bold yellow]OLLAMA (fallback)[/bold yellow]",
     }.get(mode, mode)
+
+
+def _quota_table(anthropic: dict, title: str) -> Table:
+    """Build the Anthropic quota table for one account.
+
+    1アカウントぶんのAnthropic quotaの表を作る。
+    """
+    table = Table(title=title, show_lines=False)
+    table.add_column(t("monitor.col.metric"))
+    table.add_column(t("monitor.col.remaining"), justify="right")
+    table.add_column(t("monitor.col.resets_at"), justify="right")
+    table.add_column(t("monitor.col.observed_at"), justify="right")
+    table.add_row(
+        t("monitor.row.window_5h"),
+        _fmt_pct(_remaining(anthropic.get("utilization_5h"))),
+        _fmt_reset(anthropic.get("reset_5h")),
+        _fmt_time(anthropic.get("observed_at")),
+    )
+    table.add_row(
+        t("monitor.row.window_7d"),
+        _fmt_pct(_remaining(anthropic.get("utilization_7d"))),
+        _fmt_reset(anthropic.get("reset_7d")),
+        _fmt_time(anthropic.get("observed_at")),
+    )
+    if anthropic.get("requests_remaining_ratio") is not None:
+        table.add_row(
+            t("monitor.row.requests"),
+            _fmt_pct(anthropic.get("requests_remaining_ratio")),
+            "",
+            _fmt_time(anthropic.get("observed_at")),
+        )
+    if anthropic.get("tokens_remaining_ratio") is not None:
+        table.add_row(
+            t("monitor.row.tokens"),
+            _fmt_pct(anthropic.get("tokens_remaining_ratio")),
+            "",
+            _fmt_time(anthropic.get("observed_at")),
+        )
+    table.add_row(t("monitor.row.min_remaining"), _fmt_pct(anthropic.get("remaining_ratio")), "", "")
+    return table
+
+
+def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | None) -> Group:
+    # 複数のClaudeアカウントが通っている場合の内訳。古いサーバーはこの項目を
+    # 返さないため、2つ以上あるときだけアカウント別の表示に切り替える。
+    # The per-account breakdown when several Claude accounts use the proxy.
+    # Older servers do not send it, so the per-account layout only kicks in
+    # when there are two or more.
+    accounts = data.get("accounts") or []
+    multi = len(accounts) > 1
+    if multi:
+        # アカウントごとにモードが違いうるので、1行ずつ並べる。
+        # Modes can differ per account, so each gets a line of its own.
+        mode_label = "".join(
+            f"\n  {account.get('label', '?')}: {_fmt_mode(account.get('mode', 'unknown'))}"
+            for account in accounts
+        )
+    else:
+        mode_label = _fmt_mode(data.get("mode", "unknown"))
 
     # 観測値の取得元。使用量エンドポイント経由ならquotaを消費していないことが分かる。
     # Where the reading came from: the usage endpoint means no quota was spent on it.
@@ -164,38 +226,18 @@ def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | Non
         )
     thresholds = data.get("thresholds", {})
 
-    table = Table(title=t("monitor.quota.title"), show_lines=False)
-    table.add_column(t("monitor.col.metric"))
-    table.add_column(t("monitor.col.remaining"), justify="right")
-    table.add_column(t("monitor.col.resets_at"), justify="right")
-    table.add_column(t("monitor.col.observed_at"), justify="right")
-    table.add_row(
-        t("monitor.row.window_5h"),
-        _fmt_pct(_remaining(anthropic.get("utilization_5h"))),
-        _fmt_reset(anthropic.get("reset_5h")),
-        _fmt_time(anthropic.get("observed_at")),
-    )
-    table.add_row(
-        t("monitor.row.window_7d"),
-        _fmt_pct(_remaining(anthropic.get("utilization_7d"))),
-        _fmt_reset(anthropic.get("reset_7d")),
-        _fmt_time(anthropic.get("observed_at")),
-    )
-    if anthropic.get("requests_remaining_ratio") is not None:
-        table.add_row(
-            t("monitor.row.requests"),
-            _fmt_pct(anthropic.get("requests_remaining_ratio")),
-            "",
-            _fmt_time(anthropic.get("observed_at")),
-        )
-    if anthropic.get("tokens_remaining_ratio") is not None:
-        table.add_row(
-            t("monitor.row.tokens"),
-            _fmt_pct(anthropic.get("tokens_remaining_ratio")),
-            "",
-            _fmt_time(anthropic.get("observed_at")),
-        )
-    table.add_row(t("monitor.row.min_remaining"), _fmt_pct(anthropic.get("remaining_ratio")), "", "")
+    # Anthropicの表。複数アカウントのときは、アカウント名を題に添えて1つずつ並べる。
+    # The Anthropic table(s): with several accounts, one each, named in the title.
+    if multi:
+        tables = [
+            _quota_table(
+                account.get("anthropic") or {},
+                f"{t('monitor.quota.title')} · {account.get('label', '?')}",
+            )
+            for account in accounts
+        ]
+    else:
+        tables = [_quota_table(anthropic, t("monitor.quota.title"))]
 
     ollama_table = Table(title=t("monitor.ollama.title"), show_lines=False)
     ollama_table.add_column(t("monitor.col.item"))
@@ -269,7 +311,7 @@ def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | Non
         key = "monitor.ollama.unavailable." + reason
         why = t(key) if reason in OLLAMA_UNAVAILABLE_REASONS else reason
         footer = Panel(t("monitor.footer.fallback_off", reason=why), border_style="dim")
-        return Group(header, table, footer)
+        return Group(header, *tables, footer)
 
     footer = Panel(
         t(
@@ -286,7 +328,7 @@ def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | Non
         border_style="dim",
     )
 
-    return Group(header, table, ollama_table, footer)
+    return Group(header, *tables, ollama_table, footer)
 
 
 def run_monitor(host: str, port: int, interval: float) -> None:

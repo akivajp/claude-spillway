@@ -20,6 +20,7 @@ import time
 
 import httpx
 
+from .accounts import Account, AccountRegistry
 from .backends import ProxyBackends
 from .config import Settings, load_ollama_session
 from .models import DirectModelRegistry, parse_ollama_models
@@ -28,7 +29,6 @@ from .quota import (
     OllamaResetEstimator,
     OllamaSnapshot,
     QuotaSnapshot,
-    QuotaTracker,
     parse_ollama_credit_balance,
     parse_ollama_usage,
     parse_ollama_usage_page,
@@ -63,12 +63,16 @@ class RecoveryProbe:
         self,
         settings: Settings,
         backends: ProxyBackends,
-        tracker: QuotaTracker,
+        accounts: AccountRegistry,
         direct_models: DirectModelRegistry | None = None,
     ) -> None:
         self._settings = settings
         self._backends = backends
-        self._tracker = tracker
+        #: アカウントの台帳。Anthropicのquotaはアカウントごとに確認し、Ollamaの
+        #: 状態は台帳を通じて全アカウントへ伝える。
+        #: The account registry: Anthropic's quota is checked per account, and
+        #: Ollama's state reaches every account through it.
+        self._accounts = accounts
         #: 既定値を持たせているのは、モデル一覧を使わない呼び出し(テスト等)でも
         #: そのまま構築できるようにするため。
         #: Defaulted so callers that do not care about the model list (tests,
@@ -76,16 +80,12 @@ class RecoveryProbe:
         self._direct_models = direct_models or DirectModelRegistry(settings.direct_models)
         self._models_refreshed_at: float | None = None
         self._task: asyncio.Task[None] | None = None
-        self._captured_headers: dict[str, str] = {}
-        # Set once the usage endpoint answers in a way that will not change on a
-        # retry (no OAuth token, endpoint gone, beta withdrawn). Prevents
-        # hammering a URL that is never going to work for this account.
-        # 使用量エンドポイントが「再試行しても変わらない」形で失敗した場合に立てる
-        # (OAuthトークンが無い、エンドポイントが消えた、beta提供終了など)。
-        # このアカウントでは成功し得ないURLを叩き続けるのを防ぐ。
-        self._usage_unavailable = False
-        # 同上、Ollama側の使用量エンドポイントについて。
-        # The same, for Ollama's usage endpoint.
+        # Ollama側の使用量エンドポイントが「再試行しても変わらない」形で失敗した
+        # 場合に立てる。Anthropic側の同種のフラグと控えた認証ヘッダーは、
+        # アカウントごとに Account が持つ。
+        # Set once Ollama's usage endpoint fails in a way a retry will not
+        # change. The matching flag for Anthropic, and the captured auth
+        # headers, live on each Account.
         self._ollama_usage_unavailable = False
         # Ollamaはリセット時刻を返さないため、利用率の上昇から上限値を推定する。
         # Ollama reports no reset times, so bound them from utilization rises.
@@ -107,25 +107,38 @@ class RecoveryProbe:
         #: 値は :data:`OLLAMA_PROBLEM_CODES` のいずれかで、監視画面に表示される。
         self.ollama_usage_problem: str | None = None
 
-    def capture_auth_headers(self, headers: dict[str, str]) -> None:
+    def capture_auth_headers(self, headers: dict[str, str], account: Account | None = None) -> None:
         """Stash the auth headers seen while relaying normally (for probing).
 
         The proxy holds no Anthropic credentials of its own, so this is the only
         way it ever gets one. Polling can only start once a real request has
-        passed through.
+        passed through. ``account`` is the account the headers belong to; left
+        out, it is worked out from the headers themselves.
 
         通常モードでの転送時に、認証ヘッダーを控えておく(プローブ送信用)。
         このプロキシはAnthropicの認証情報を自前で持たないため、これが唯一の入手
         経路であり、実リクエストが1度通るまでポーリングは開始できない。
+        ``account`` はヘッダーの持ち主のアカウント。省略時はヘッダーから特定する。
         """
+        if account is None:
+            account = self._accounts.resolve(headers)
+        if account is None:
+            return
+        previous = {name: account.captured_headers.get(name) for name in _CAPTURED_HEADER_NAMES}
         for name in _CAPTURED_HEADER_NAMES:
             if name in headers:
-                self._captured_headers[name] = headers[name]
+                account.captured_headers[name] = headers[name]
+        if any(account.captured_headers.get(name) != value for name, value in previous.items()):
+            # 認証情報が変わった(トークンの更新など)。以前の認証情報で使用量
+            # エンドポイントが使えなかったとしても、新しいものでは試し直す。
+            # The credential changed (a refreshed token, ...). Whatever the usage
+            # endpoint said to the old one, the new one deserves a fresh try.
+            account.usage_unavailable = False
         # A credential just arrived: start polling even in normal mode, so the
         # monitor has fresh numbers without waiting for the next request.
         # 資格情報が手に入ったので、通常モードでもポーリングを開始する。
         # 次のリクエストを待たずにmonitorへ最新の数値を出せるようにするため。
-        if self._captured_headers:
+        if account.captured_headers:
             self.start()
 
     def start(self) -> None:
@@ -178,7 +191,7 @@ class RecoveryProbe:
                     await self._refresh_ollama_models()
                 except Exception:
                     logger.exception("ollama model listing failed")
-                if not self._captured_headers:
+                if not any(account.captured_headers for account in self._accounts.accounts):
                     continue
                 try:
                     await self._probe_once()
@@ -190,25 +203,42 @@ class RecoveryProbe:
             pass
 
     async def _probe_once(self) -> None:
-        previous_mode = self._tracker.mode
         # Ollama側も毎回更新する。読み取りはリクエスト数に計上されないため無料。
         # Refresh Ollama too; reading its usage is not counted as a request.
         await self._refresh_ollama_usage()
-        snapshot = await self._read_usage_endpoint()
-        if snapshot is None and previous_mode is BackendMode.FALLBACK:
+        for account in self._accounts.accounts:
+            if not account.captured_headers:
+                continue
+            try:
+                await self._probe_account(account)
+            except Exception:
+                # 1つのアカウントの失敗で、他のアカウントの確認を止めない。
+                # One account failing must not stop the others being checked.
+                logger.exception("quota probe failed for account %s", self._accounts.label(account))
+
+    async def _probe_account(self, account: Account) -> None:
+        """Refresh one account's Anthropic quota, switching it back if recovered.
+
+        1つのアカウントのAnthropic quotaを更新し、回復していれば戻す。
+        """
+        tracker = account.tracker
+        previous_mode = tracker.mode
+        snapshot = await self._read_usage_endpoint(account)
+        if snapshot is None and previous_mode is BackendMode.FALLBACK and account.captured_headers:
             # No free reading available, and we are in fallback with no relayed
             # traffic to learn from: spend a minimal request to detect recovery.
             # 無料で読める手段が無く、かつフォールバック中で中継トラフィックからも
             # 学習できないため、回復検知のために最小のリクエストを1回だけ使う。
-            snapshot = await self._read_messages_probe()
+            snapshot = await self._read_messages_probe(account)
         if snapshot is None:
             return
 
-        new_mode = self._tracker.observe(snapshot)
+        new_mode = tracker.observe(snapshot)
         ratio = snapshot.remaining_ratio()
         logger.info(
-            "quota probe (%s): remaining=%s",
+            "quota probe (%s, account %s): remaining=%s",
             snapshot.source,
+            self._accounts.label(account),
             f"{ratio * 100:.1f}%" if ratio is not None else "unknown",
         )
         if new_mode is not previous_mode:
@@ -298,7 +328,7 @@ class RecoveryProbe:
             # Only without measured resets, bound them from utilization movement.
             # Display-only: routing decisions still run on the measured values alone.
             snapshot = self._ollama_reset_estimator.update(snapshot)
-        self._tracker.observe_ollama(snapshot)
+        self._accounts.observe_ollama(snapshot)
 
     async def _read_ollama_usage_page(self, cookie: str) -> OllamaSnapshot | None:
         """Read utilization and reset times from the ollama.com settings page.
@@ -354,13 +384,13 @@ class RecoveryProbe:
                 # No meters and a zero pay-as-you-go balance: there is nothing
                 # to spend. This is a lapsed plan, not a redesigned page, so
                 # Ollama stops being a failover target and leaves the views.
-                if self._tracker.ollama_unavailable_reason != "no_allocation":
+                if self._accounts.ollama_unavailable_reason != "no_allocation":
                     logger.warning(
                         "ollama account has no usage allowance (no meters, balance $0); "
                         "failover to ollama is off until it has one again"
                     )
                 self.ollama_usage_problem = None
-                self._tracker.mark_ollama_unavailable("no_allocation")
+                self._accounts.mark_ollama_unavailable("no_allocation")
                 return None
             # ページの形が変わった可能性がある。直る可能性もあるため止めはしないが、
             # 毎回ログを出さないよう、状態が変わったときだけ報告する。
@@ -410,18 +440,18 @@ class RecoveryProbe:
             return None
         return snapshot
 
-    async def _read_usage_endpoint(self) -> QuotaSnapshot | None:
-        """Read quota from the OAuth usage endpoint. Returns ``None`` if unusable.
+    async def _read_usage_endpoint(self, account: Account) -> QuotaSnapshot | None:
+        """Read one account's quota from the OAuth usage endpoint, or ``None``.
 
-        OAuth使用量エンドポイントからquotaを読む。使えない場合は ``None``。
+        OAuth使用量エンドポイントから1アカウントのquotaを読む。使えない場合は ``None``。
         """
-        if not self._settings.quota.use_usage_endpoint or self._usage_unavailable:
+        if not self._settings.quota.use_usage_endpoint or account.usage_unavailable:
             return None
-        authorization = self._captured_headers.get("authorization")
+        authorization = account.captured_headers.get("authorization")
         if not authorization:
             # API-key auth: this endpoint is OAuth-only, so never try it.
             # APIキー認証の場合、このエンドポイントはOAuth専用なので試さない。
-            self._usage_unavailable = True
+            account.usage_unavailable = True
             logger.debug("no OAuth bearer token captured; usage endpoint disabled")
             return None
 
@@ -433,13 +463,29 @@ class RecoveryProbe:
             logger.debug("usage endpoint request failed: %s", exc)
             return None
 
+        if response.status_code == 401:
+            # 控えていたトークンが失効した。しばらく使われていないアカウントでは
+            # 普通に起こる(トークンは数時間で更新される)。このアカウントの次の
+            # リクエストが新しいトークンを運んでくるまで、確認を休む。失効した
+            # トークンでは従来プローブも通らないため、そちらにも落とさない。
+            # The stashed token has expired - routine for an account that has
+            # been idle, since tokens are refreshed every few hours. Rest until
+            # the account's next request brings a new one; the paid probe would
+            # be refused with the same token, so it is not tried either.
+            account.captured_headers.clear()
+            logger.info(
+                "stashed credential for account %s has expired; waiting for its next request",
+                self._accounts.label(account),
+            )
+            return None
+
         if response.status_code != 200:
             # 4xx other than 429 will not fix itself: stop trying. 429 and 5xx
             # are transient, so leave the endpoint enabled.
             # 429以外の4xxは再試行しても直らないため以後試さない。429と5xxは
             # 一時的なものとみなして有効なままにする。
             if 400 <= response.status_code < 500 and response.status_code != 429:
-                self._usage_unavailable = True
+                account.usage_unavailable = True
                 logger.info(
                     "usage endpoint unavailable (HTTP %s); falling back to relayed headers",
                     response.status_code,
@@ -456,7 +502,7 @@ class RecoveryProbe:
             # このレスポンスは公開APIではないため、形が変わっても落とさずに
             # 「データなし」として扱う。
             logger.info("usage endpoint payload not understood (%s); ignoring", exc)
-            self._usage_unavailable = True
+            account.usage_unavailable = True
             return None
 
         if snapshot.remaining_ratio() is None:
@@ -464,7 +510,7 @@ class RecoveryProbe:
             return None
         return snapshot
 
-    async def _read_messages_probe(self) -> QuotaSnapshot | None:
+    async def _read_messages_probe(self, account: Account) -> QuotaSnapshot | None:
         """Send a minimal request and read quota off its response headers.
 
         This does consume a little quota, which is why it is the fallback.
@@ -477,6 +523,6 @@ class RecoveryProbe:
             "max_tokens": self._settings.quota.probe_max_tokens,
             "messages": [{"role": "user", "content": "ping"}],
         }
-        headers = {**self._captured_headers, "content-type": "application/json"}
+        headers = {**account.captured_headers, "content-type": "application/json"}
         response = await self._backends.probe_anthropic(headers, payload)
         return parse_quota_headers(response.headers)

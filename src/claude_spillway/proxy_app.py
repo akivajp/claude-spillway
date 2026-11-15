@@ -15,11 +15,18 @@ from importlib import resources
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
+from .accounts import ORGANIZATION_HEADER, Account, AccountRegistry, parse_account_uuid
 from .backends import ProxyBackends, to_streaming_response
 from .config import Settings
 from .i18n import get_language, negotiate_language, set_language, supported_languages, t
 from .models import DirectModelRegistry
-from .quota import OLLAMA_PAYMENT_RETRY_SECONDS, BackendMode, QuotaTracker, RoutingPolicy
+from .quota import (
+    OLLAMA_PAYMENT_RETRY_SECONDS,
+    BackendMode,
+    OllamaState,
+    QuotaTracker,
+    RoutingPolicy,
+)
 from .recovery import RecoveryProbe
 
 logger = logging.getLogger("claude_spillway.proxy")
@@ -43,7 +50,6 @@ _FAILOVER_PATH = "v1/messages"
 _COUNT_TOKENS_PATH = "v1/messages/count_tokens"
 
 _STARTED_AT = time.time()
-
 #: Labels the dashboard needs, mapped onto the keys its JavaScript reads.
 #: Most are shared with the TUI so the two views cannot drift in wording.
 #:
@@ -201,6 +207,51 @@ def _rewrite_model(body: bytes, model: str) -> bytes:
     return json.dumps(data).encode("utf-8")
 
 
+def _anthropic_status(tracker: QuotaTracker) -> dict[str, object]:
+    """Describe one tracker's latest Anthropic reading for the status endpoint.
+
+    1つのトラッカーが持つ直近のAnthropic観測値を、ステータスAPI用の形にする。
+    """
+    snapshot = tracker.last_snapshot
+    return {
+        "utilization_5h": snapshot.utilization_5h if snapshot else None,
+        "utilization_7d": snapshot.utilization_7d if snapshot else None,
+        "requests_remaining_ratio": snapshot.requests_remaining_ratio if snapshot else None,
+        "tokens_remaining_ratio": snapshot.tokens_remaining_ratio if snapshot else None,
+        "remaining_ratio": snapshot.remaining_ratio() if snapshot else None,
+        "observed_at": snapshot.observed_at if snapshot else None,
+        # 各ウィンドウのリセット時刻(エポック秒)と、この観測値の取得元。
+        # When each window resets (epoch seconds), and where the reading came from.
+        "reset_5h": snapshot.reset_5h if snapshot else None,
+        "reset_7d": snapshot.reset_7d if snapshot else None,
+        "source": snapshot.source if snapshot else None,
+    }
+
+
+def _account_status(account: Account, label: str) -> dict[str, object]:
+    """Describe one account for the status endpoint.
+
+    Identifiers only - never the credential, nor anything derived from it that
+    could stand in for it.
+
+    1つのアカウントをステータスAPI用の形にする。
+    載せるのは識別子だけで、認証情報そのものや、その代わりに使えるものは載せない。
+    """
+    tracker = account.tracker
+    return {
+        "id": account.id,
+        # 表示用の短い名前 / a short name for display
+        "label": label,
+        "account_uuid": account.account_uuid,
+        "organization_id": account.organization_id,
+        "mode": tracker.mode.value,
+        "reason": tracker.last_reason,
+        "last_switch_at": tracker.last_switch_at,
+        "last_request_at": account.last_request_at,
+        "anthropic": _anthropic_status(tracker),
+    }
+
+
 def create_app(settings: Settings, backends: ProxyBackends | None = None) -> FastAPI:
     """Build the app. ``backends`` is exposed so tests can inject a mock.
 
@@ -208,34 +259,45 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
     """
     backends = backends or ProxyBackends(settings)
     routing = settings.routing
-    tracker = QuotaTracker(
-        fallback_threshold_pct=settings.quota.fallback_threshold_pct,
-        recovery_threshold_pct=settings.quota.recovery_threshold_pct,
-        # 未知のポリシー名は既定(anthropic_first)に倒す。設定ミスで起動できなく
-        # なるより、従来どおりの安全側で動く方が望ましい。
-        # An unknown policy name falls back to the default: running with the
-        # original behaviour beats refusing to start over a config typo.
-        policy=_resolve_policy(routing.policy),
-        ollama_min_remaining_pct=routing.ollama_min_remaining_pct,
-        balance_session_floor_pct=routing.balance_session_floor_pct,
-        balance_margin_pct=routing.balance_margin_pct,
-        anthropic_priority_weight=routing.anthropic_priority_weight,
-        ollama_failure_threshold=routing.ollama_failure_threshold,
-        reverse_failover_min_5h_pct=routing.reverse_failover_min_5h_pct,
-        reverse_failover_cooldown_seconds=routing.reverse_failover_cooldown_seconds,
-    )
+    # 未知のポリシー名は既定(anthropic_first)に倒す。設定ミスで起動できなく
+    # なるより、従来どおりの安全側で動く方が望ましい。
+    # An unknown policy name falls back to the default: running with the
+    # original behaviour beats refusing to start over a config typo.
+    policy = _resolve_policy(routing.policy)
+    # Ollamaの状態は全アカウントで1つ。Anthropicのquotaはアカウントごとに別なので、
+    # トラッカーはアカウントごとに作り、Ollamaの状態だけを共有させる。
+    # One Ollama state for all accounts. Anthropic's quota is per account, so
+    # each account gets a tracker of its own, sharing only the Ollama state.
+    ollama_state = OllamaState()
+
+    def _make_tracker() -> QuotaTracker:
+        return QuotaTracker(
+            fallback_threshold_pct=settings.quota.fallback_threshold_pct,
+            recovery_threshold_pct=settings.quota.recovery_threshold_pct,
+            policy=policy,
+            ollama_min_remaining_pct=routing.ollama_min_remaining_pct,
+            balance_session_floor_pct=routing.balance_session_floor_pct,
+            balance_margin_pct=routing.balance_margin_pct,
+            anthropic_priority_weight=routing.anthropic_priority_weight,
+            ollama_failure_threshold=routing.ollama_failure_threshold,
+            reverse_failover_min_5h_pct=routing.reverse_failover_min_5h_pct,
+            reverse_failover_cooldown_seconds=routing.reverse_failover_cooldown_seconds,
+            ollama_state=ollama_state,
+        )
+
+    accounts = AccountRegistry(_make_tracker)
     if not settings.ollama.api_key:
         # APIキーが無ければOllamaへは送れない。フェイルオーバー先が無いものとして
         # 扱い、監視画面にもOllama側を出さない。
         # Without an API key nothing can be sent to Ollama: there is no failover
         # target, and the monitoring views leave the Ollama side out.
-        tracker.mark_ollama_unavailable("not_configured")
+        accounts.mark_ollama_unavailable("not_configured")
     # 名前でのルーティング(直結)は、quotaによるルーティングとは独立している。
     # レジストリはプロキシとバックグラウンドの取得処理で共有する。
     # Name-based (direct) routing is independent of quota-based routing.
     # The registry is shared between the proxy and the background refresh.
     direct_models = DirectModelRegistry(settings.direct_models)
-    recovery_probe = RecoveryProbe(settings, backends, tracker, direct_models)
+    recovery_probe = RecoveryProbe(settings, backends, accounts, direct_models)
 
     @asynccontextmanager
     async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -255,7 +317,12 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
 
     app = FastAPI(title="claude-spillway", lifespan=_lifespan)
     app.state.backends = backends
-    app.state.tracker = tracker
+    app.state.accounts = accounts
+    # 起動時からあるアカウントのトラッカー。アカウントが1つだけなら、これが
+    # 唯一のトラッカーである。
+    # The tracker of the account that exists from startup - the only tracker
+    # there is while a single account uses the proxy.
+    app.state.tracker = accounts.primary.tracker
     app.state.recovery_probe = recovery_probe
     app.state.direct_models = direct_models
     app.state.settings = settings
@@ -266,9 +333,21 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
 
         現在のバックエンドモードやquota観測値を返す監視用エンドポイント(TUIから利用)。
         """
-        snapshot = tracker.last_snapshot
-        ollama_snapshot = tracker.ollama_snapshot
+        # 最上位の mode / reason / anthropic は、直近にリクエストを送ってきた
+        # アカウントのもの。アカウントが1つだけなら従来とまったく同じ内容になる。
+        # 全アカウントの内訳は accounts に並べる。
+        # The top-level mode / reason / anthropic describe the account that most
+        # recently sent a request - exactly what they always were while there
+        # is a single account. Every account is listed under ``accounts``.
+        current = accounts.current
+        tracker = current.tracker
+        ollama_snapshot = accounts.ollama_snapshot
         stats = backends.ollama_stats
+        tracked = [
+            _account_status(account, accounts.label(account))
+            for account in accounts.accounts
+            if account.identified
+        ]
         return JSONResponse(
             {
                 "mode": tracker.mode.value,
@@ -282,19 +361,12 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
                     "fallback_pct": settings.quota.fallback_threshold_pct,
                     "recovery_pct": settings.quota.recovery_threshold_pct,
                 },
-                "anthropic": {
-                    "utilization_5h": snapshot.utilization_5h if snapshot else None,
-                    "utilization_7d": snapshot.utilization_7d if snapshot else None,
-                    "requests_remaining_ratio": snapshot.requests_remaining_ratio if snapshot else None,
-                    "tokens_remaining_ratio": snapshot.tokens_remaining_ratio if snapshot else None,
-                    "remaining_ratio": snapshot.remaining_ratio() if snapshot else None,
-                    "observed_at": snapshot.observed_at if snapshot else None,
-                    # 各ウィンドウのリセット時刻(エポック秒)と、この観測値の取得元。
-                    # When each window resets (epoch seconds), and where the reading came from.
-                    "reset_5h": snapshot.reset_5h if snapshot else None,
-                    "reset_7d": snapshot.reset_7d if snapshot else None,
-                    "source": snapshot.source if snapshot else None,
-                },
+                "anthropic": _anthropic_status(tracker),
+                # このプロキシを通った各Claudeアカウント。quotaとフェイルオーバーの
+                # 状態はアカウントごとに別である。まだ何も通っていなければ空。
+                # Each Claude account that has sent traffic through this proxy;
+                # quota and failover state are per account. Empty until one has.
+                "accounts": tracked,
                 "ollama": {
                     # フェイルオーバー先として使えるか。false の間はフェイルオーバー
                     # せず、監視画面もOllama側を表示しない。理由は
@@ -303,8 +375,8 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
                     # false the proxy never fails over and the views hide the
                     # Ollama side; the reason is one of
                     # quota.OLLAMA_UNAVAILABLE_REASONS.
-                    "available": tracker.ollama_unavailable_reason is None,
-                    "unavailable_reason": tracker.ollama_unavailable_reason,
+                    "available": accounts.ollama_unavailable_reason is None,
+                    "unavailable_reason": accounts.ollama_unavailable_reason,
                     # Account-wide usage, read from the ollama.com settings page
                     # (or, without a session cookie, Ollama's usage endpoint).
                     # ollama.comの設定ページ(セッションCookie未設定時は使用量
@@ -409,6 +481,24 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         is_failover_target = request.method == "POST" and full_path == _FAILOVER_PATH
         is_count_tokens = request.method == "POST" and full_path == _COUNT_TOKENS_PATH
 
+        # どのClaudeアカウントのリクエストかを特定する。新しいアカウントを作るのは
+        # 推論リクエストのときだけにする。アカウントの識別子を運んでいるのは
+        # その本文だけで、他のリクエストから作ると、同じアカウントを二重に
+        # 数えてしまうため。それ以外のリクエストは、既知の認証情報なら
+        # そのアカウントに帰属させ、未知なら帰属させない(None)。
+        # Work out which Claude account this request belongs to. A new account
+        # is only ever started from an inference request: its body is the one
+        # place the account's identity travels, and starting one from anything
+        # else would count the same account twice. Other requests are
+        # attributed when their credential is already known, and left
+        # unattributed (None) otherwise.
+        account: Account | None = accounts.resolve(
+            header_map,
+            (lambda: parse_account_uuid(body)) if is_failover_target else None,
+            create=is_failover_target,
+        )
+        tracker = account.tracker if account is not None else None
+
         # 直結判定はquotaより先に行う。Ollamaにしか存在しないモデル名は、
         # Anthropicへ中継しても404にしかならず、quotaの残量とは無関係だからである。
         # Direct routing is decided ahead of quota: a model name that exists
@@ -455,7 +545,12 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
             )
             return to_streaming_response(response)
 
-        if is_failover_target and tracker.mode is BackendMode.FALLBACK:
+        if (
+            is_failover_target
+            and account is not None
+            and tracker is not None
+            and tracker.mode is BackendMode.FALLBACK
+        ):
             target_model = (
                 settings.model_mapping.resolve(requested_model) if requested_model else None
             )
@@ -467,8 +562,10 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
                 # Let the tracker decide whether to go back to Anthropic when Ollama
                 # keeps failing. In `finally` so it also runs when this raises.
                 failures = backends.ollama_stats.consecutive_failures
+                # Ollamaの不調はどのアカウントにも関わるため、全アカウントに伝える。
+                # A struggling Ollama concerns every account, so all are told.
                 previous_mode = tracker.mode
-                new_mode = tracker.note_ollama_failures(failures)
+                new_mode = accounts.note_ollama_failures(failures, account)
                 if new_mode is not previous_mode:
                     logger.warning(
                         "ollama failed %d times in a row; switching backend %s -> %s",
@@ -489,7 +586,7 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
             # Anthropic is spent its 429 comes back instead, which is the truer
             # account of what is wrong.
             await response.aclose()
-            tracker.mark_ollama_unavailable(
+            accounts.mark_ollama_unavailable(
                 "payment_required", retry_after_seconds=OLLAMA_PAYMENT_RETRY_SECONDS
             )
             logger.warning(
@@ -502,9 +599,20 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         # リクエスト、またはOllamaが402を返して送り直すリクエストのいずれか。
         # Reached by requests that are not failover targets, by those arriving
         # in ANTHROPIC mode, and by those Ollama just answered with a 402.
-        recovery_probe.capture_auth_headers(header_map)
         response, snapshot = await backends.forward_to_anthropic(request, body)
-        if is_failover_target:
+        if account is not None:
+            # レスポンスが名指しする組織で、アカウントを確定する(同じアカウントが
+            # 複数の組織に属する場合、ここで初めて区別がつく)。認証ヘッダーを
+            # 控えるのは確定後にする。先に控えると、推測が外れていた場合に
+            # 別アカウントのトークンで使用量を読んでしまう。
+            # Settle the account by the organization the response names - the
+            # first point at which one account in several organizations can be
+            # told apart. The auth headers are stashed only after that: stashed
+            # earlier, a wrong guess would read usage with another account's token.
+            account = accounts.confirm(account, header_map, response.headers.get(ORGANIZATION_HEADER))
+            tracker = account.tracker
+            recovery_probe.capture_auth_headers(header_map, account)
+        if is_failover_target and tracker is not None:
             previous_mode = tracker.mode
             new_mode = tracker.observe(snapshot)
             if new_mode is not previous_mode:
