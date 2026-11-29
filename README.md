@@ -134,6 +134,19 @@ The account is decided in this order:
 - An account chosen by quota is kept for that directory for `sticky_minutes` (300 by default), so the several processes an editor window starts all land on one account. It is re-chosen early if that account runs low.
 - `claude-spillway account list` shows each account's headroom and the account the current directory would get. Decisions are logged to `~/.local/share/claude-spillway/launch.log`.
 
+#### Freezing an account you will not use for a while
+
+```sh
+claude-spillway account freeze team     # set it aside
+claude-spillway account unfreeze team   # bring it back
+```
+
+- Freezing adds one line, `frozen: true`, to that profile in the config (unfreezing removes it). The profile, its sign-in and its pins are all kept.
+- The launcher never chooses a frozen account. A pin or `projects` entry naming it is passed over, and the next rule decides; naming it in `CLAUDE_SPILLWAY_ACCOUNT` is an error.
+- The proxy stops checking a frozen account's quota and leaves it off the status and the dashboard. A running proxy notices the config change by itself, so no restart is needed.
+- Sessions already open carry on: freezing does not block that account's traffic.
+- The last account that is not frozen cannot be frozen.
+
 ### Why only `/v1/messages` fails over
 
 Only the actual inference call (`POST /v1/messages`) is subject to
@@ -469,7 +482,7 @@ If neither exists, claude-spillway starts on its built-in defaults. Key fields:
 | `direct_models.picker.settings_path` | `~/.claude/settings.json` | Settings file `models --sync-picker` updates |
 | `direct_models.picker.behaves_as` | `claude-sonnet-5` | Known model whose client-side handling Claude Code applies to these rows |
 | `direct_models.picker.extended_context` | `[]` | Patterns whose rows claim a 1M-token context |
-| `accounts.profiles` | `[]` | The Claude accounts the launcher chooses between (`name` / `config_dir` / `projects`); `claude-spillway account add` adds one |
+| `accounts.profiles` | `[]` | The Claude accounts the launcher chooses between (`name` / `config_dir` / `projects` / `frozen`); `claude-spillway account add` adds one, `account freeze` / `unfreeze` set one aside and bring it back |
 | `accounts.selection` | `most_remaining` | `most_remaining` (the account with the most headroom) or `first` (always the first) |
 | `accounts.prefer_margin_pct` | `10.0` | An earlier account is chosen while within this many points of the best |
 | `accounts.sticky_minutes` | `300.0` | How long a directory keeps the account chosen for it, in minutes |

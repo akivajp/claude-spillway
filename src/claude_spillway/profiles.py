@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import os
 import re
 import subprocess
@@ -71,6 +72,8 @@ LAUNCH_LOG_FILE_NAME = "launch.log"
 #: 手前で走るため、短くしてある。
 _STATUS_TIMEOUT_SECONDS = 1.5
 
+_logger = logging.getLogger("claude_spillway.profiles")
+
 
 @dataclass(frozen=True)
 class Choice:
@@ -83,10 +86,10 @@ class Choice:
     """
 
     profile: AccountProfile | None
-    #: One of: not_configured, env, config_dir_set, pin, project, first,
-    #: proxy_unreachable, most_remaining, sticky.
-    #: not_configured / env / config_dir_set / pin / project / first /
-    #: proxy_unreachable / most_remaining / sticky のいずれか。
+    #: One of: not_configured, all_frozen, env, config_dir_set, pin, project,
+    #: first, proxy_unreachable, most_remaining, sticky.
+    #: not_configured / all_frozen / env / config_dir_set / pin / project /
+    #: first / proxy_unreachable / most_remaining / sticky のいずれか。
     reason: str
     #: Remaining ratio (0-1) per profile name, when quota was consulted.
     #: ``None`` for an account the proxy has no reading for.
@@ -98,6 +101,10 @@ class Choice:
     #: 選んだプロファイル自身のサインインが使われるよう、起動時に外した
     #: 認証情報の環境変数。
     dropped_env: tuple[str, ...] = ()
+    #: A frozen account that a pin or ``projects`` entry pointed at, and that
+    #: was passed over for this choice.
+    #: 固定や ``projects`` が指していたが、凍結中のため使わなかったアカウント。
+    passed_over: str | None = None
 
 
 # ----------------------------------------------------------------------
@@ -194,14 +201,27 @@ def match_tracked_account(
     """
     account_uuid, organization_id = profile_identity(profile)
     for account in tracked:
-        if organization_id and account.get("organization_id") == organization_id:
-            theirs = account.get("account_uuid")
-            if account_uuid and theirs and account_uuid != theirs:
-                continue
-            return account
-        if not organization_id and account_uuid and account.get("account_uuid") == account_uuid:
+        if identity_matches(account_uuid, organization_id, account):
             return account
     return None
+
+
+def identity_matches(
+    account_uuid: str | None, organization_id: str | None, tracked: Mapping[str, Any]
+) -> bool:
+    """Whether one tracked account has a profile's ``(account UUID, organization)``.
+
+    Matched by organization, and additionally by account UUID where both sides
+    know one; by UUID alone when the profile's organization is unknown.
+
+    追跡中のアカウント1つが、プロファイルの ``(アカウントUUID, 組織)`` と一致するか。
+    組織で照合し、双方がUUIDを知っていればそれも一致を求める。プロファイルの
+    組織が不明な場合はUUIDだけで照合する。
+    """
+    if organization_id and tracked.get("organization_id") == organization_id:
+        theirs = tracked.get("account_uuid")
+        return not (account_uuid and theirs and account_uuid != theirs)
+    return bool(not organization_id and account_uuid and tracked.get("account_uuid") == account_uuid)
 
 
 def profile_names_by_account(
@@ -430,11 +450,22 @@ def find_pin(
 def find_project_profile(directory: Path, accounts: AccountsConfig) -> AccountProfile | None:
     """Return the profile whose ``projects`` cover ``directory``, most specific first.
 
+    Frozen profiles are left out: their ``projects`` do not apply while frozen.
+
     ``projects`` が ``directory`` に該当するプロファイルを返す。複数あれば、
-    より深いディレクトリに一致したものを優先する。
+    より深いディレクトリに一致したものを優先する。凍結中のプロファイルは除く
+    (凍結している間、その ``projects`` は効かない)。
+    """
+    return _match_projects(directory, accounts.active_profiles())
+
+
+def _match_projects(directory: Path, candidates: list[AccountProfile]) -> AccountProfile | None:
+    """The first of ``candidates`` whose ``projects`` cover ``directory``, nearest match first.
+
+    ``candidates`` のうち ``projects`` が ``directory`` に該当するものを、近い一致を優先して返す。
     """
     for ancestor in _ancestors(directory):
-        for profile in accounts.profiles:
+        for profile in candidates:
             for pattern in profile.projects:
                 if fnmatch.fnmatchcase(ancestor, os.path.expanduser(pattern).rstrip("/") or "/"):
                     return profile
@@ -640,6 +671,108 @@ def add_profiles_to_config_text(text: str, entries: list[tuple[str, str]]) -> st
     return new_text
 
 
+def _profiles_in(text: str) -> list[dict[str, Any]]:
+    """The profiles in a config text, as plain dicts with defaults filled in.
+
+    設定テキスト中のプロファイルを、既定値を補った辞書のリストで返す。
+    """
+    loaded = yaml.safe_load(text) or {}
+    accounts = AccountsConfig.model_validate(
+        (loaded.get("accounts") if isinstance(loaded, dict) else None) or {}
+    )
+    return [profile.model_dump() for profile in accounts.profiles]
+
+
+def set_frozen_in_config_text(text: str, name: str, frozen: bool) -> str:
+    """Return ``text`` with the profile ``name`` frozen or unfrozen.
+
+    Freezing adds ``frozen: true`` right under the profile's first line;
+    unfreezing removes the ``frozen:`` line, so the profile reads as it did
+    before. As with :func:`add_profiles_to_config_text` the file is edited as
+    text to keep its comments, and the result is parsed back: only that one
+    profile's ``frozen`` may have changed, or :class:`ConfigEditError` is raised.
+
+    ``text`` のプロファイル ``name`` を凍結(または解除)したものを返す。
+    凍結ではプロファイルの1行目の直下に ``frozen: true`` を足し、解除では
+    ``frozen:`` の行を消す(凍結前と同じ書き方に戻る)。
+    :func:`add_profiles_to_config_text` と同じく、コメントを残すためテキストとして
+    編集し、結果を読み直して検証する。そのプロファイルの ``frozen`` 以外が
+    変わっていれば :class:`ConfigEditError` を送出する。
+    """
+    lines = text.splitlines()
+    block_header = re.compile(r"^accounts\s*:\s*(#.*)?$")
+    top = next((i for i, line in enumerate(lines) if block_header.match(line)), None)
+    if top is None:
+        raise ConfigEditError("no accounts section to edit")
+    end = next(
+        (i for i in range(top + 1, len(lines)) if _is_content(lines[i]) and _indent_of(lines[i]) == 0),
+        len(lines),
+    )
+    profiles_header = re.compile(r"^\s+profiles\s*:\s*(#.*)?$")
+    header = next((i for i in range(top + 1, end) if profiles_header.match(lines[i])), None)
+    if header is None:
+        raise ConfigEditError("accounts.profiles is missing or written inline; edit it by hand")
+    header_indent = _indent_of(lines[header])
+    block_end = next(
+        (i for i in range(header + 1, end) if _is_content(lines[i]) and _indent_of(lines[i]) <= header_indent),
+        end,
+    )
+    content = [i for i in range(header + 1, block_end) if _is_content(lines[i])]
+    starts = [i for i in content if lines[i].lstrip().startswith("- ")]
+    if not starts:
+        raise ConfigEditError("accounts.profiles has no entries")
+    item_indent = _indent_of(lines[starts[0]])
+    starts = [i for i in starts if _indent_of(lines[i]) == item_indent]
+
+    # 対象のプロファイルの行範囲を探す。name は1行目(``- name: x``)でも、
+    # 2行目以降(``  name: x``)でもよい。
+    # Find the target profile's lines; ``name`` may be on the dash line or a later one.
+    key_pad = item_indent + 2
+    name_line = re.compile(r"^(\s*-\s+|\s+)name\s*:\s*(.*?)\s*(#.*)?$")
+    target: tuple[int, int] | None = None
+    for position, start in enumerate(starts):
+        stop = starts[position + 1] if position + 1 < len(starts) else block_end
+        for i in range(start, stop):
+            match = name_line.match(lines[i])
+            if not match or (i != start and _indent_of(lines[i]) != key_pad):
+                continue
+            try:
+                value = yaml.safe_load(match.group(2))
+            except yaml.YAMLError:
+                continue
+            if value == name:
+                target = (start, stop)
+                break
+        if target is not None:
+            break
+    if target is None:
+        raise ConfigEditError(f"profile {name!r} was not found in a form this command can edit")
+
+    start, stop = target
+    frozen_line = re.compile(r"^\s+frozen\s*:")
+    existing = [i for i in range(start + 1, stop) if frozen_line.match(lines[i]) and _indent_of(lines[i]) == key_pad]
+    if lines[start].lstrip()[2:].lstrip().startswith("frozen"):
+        # ``- frozen: ...`` と1行目に書いてある形には手を出さない。
+        # ``- frozen: ...`` on the dash line itself: not something to guess at.
+        raise ConfigEditError(f"profile {name!r} has frozen on its first line; edit it by hand")
+    for i in reversed(existing):
+        del lines[i]
+    if frozen:
+        lines.insert(start + 1, " " * key_pad + "frozen: true")
+    new_text = "\n".join(lines) + "\n"
+
+    # 読み直して、対象の frozen だけが変わったことを確かめる。
+    # Parse it back: only the target's frozen may differ.
+    try:
+        before, after = _profiles_in(text), _profiles_in(new_text)
+    except Exception as exc:  # YAMLとpydanticの両方の失敗を拾う
+        raise ConfigEditError(f"the edited config does not parse: {exc}") from exc
+    expected = [{**profile, "frozen": frozen} if profile["name"] == name else profile for profile in before]
+    if after != expected:
+        raise ConfigEditError("the accounts section has a shape this command cannot edit safely")
+    return new_text
+
+
 def write_config_with_backup(path: Path, text: str) -> Path | None:
     """Write ``text`` to the config file, keeping a copy of what was there.
 
@@ -671,6 +804,18 @@ class UnknownAccountError(ValueError):
     """An account was named that the config does not define.
 
     設定に定義されていないアカウント名が指定された。
+    """
+
+
+class FrozenAccountError(UnknownAccountError):
+    """An account was named explicitly, but it is frozen.
+
+    A subclass of :class:`UnknownAccountError` so every place that refuses an
+    unknown name refuses this one the same way.
+
+    アカウントが明示的に指定されたが、凍結中である。
+    :class:`UnknownAccountError` の派生にしてあり、未知の名前を断る箇所では
+    どこでも同じように断られる。
     """
 
 
@@ -717,31 +862,58 @@ def choose_account(
 
     named = env.get(ACCOUNT_ENV_VAR)
     if named:
-        return Choice(_by_name(accounts, named), "env")
+        profile = _by_name(accounts, named)
+        if profile.frozen:
+            # 明示的に名指しされた凍結中のアカウントは、黙って別のものに替えず断る。
+            # Named outright but frozen: refuse, rather than quietly use another.
+            raise FrozenAccountError(
+                f"account {named!r} is frozen (run `claude-spillway account unfreeze {named}`)"
+            )
+        return Choice(profile, "env")
     if env.get(CONFIG_DIR_ENV_VAR):
         # 利用者が自分で設定ディレクトリを指定している。上書きしない。
         # The person set the config directory themselves; leave it alone.
         return Choice(None, "config_dir_set")
 
+    # ここから先の候補は凍結されていないプロファイルだけ。
+    # From here on only the profiles that are not frozen are candidates.
+    active = accounts.active_profiles()
+    if not active:
+        # すべて凍結中: 何も変えない(アカウント未設定と同じ扱い)。
+        # Everything is frozen: change nothing, as if none were configured.
+        return Choice(None, "all_frozen")
+    passed_over: str | None = None
+
     pinned = find_pin(directory, pins)
     if pinned is not None:
-        return Choice(_by_name(accounts, pinned[1]["account"]), "pin")
+        profile = _by_name(accounts, pinned[1]["account"])
+        if not profile.frozen:
+            return Choice(profile, "pin")
+        # 凍結中のアカウントへの固定は残したまま、今回は使わずに次の規則へ進む。
+        # A pin to a frozen account is kept, but passed over for now.
+        passed_over = profile.name
 
     project = find_project_profile(directory, accounts)
     if project is not None:
-        return Choice(project, "project")
+        return Choice(project, "project", passed_over=passed_over)
+    if passed_over is None:
+        # 凍結中のプロファイルの projects に該当していたかを、記録のために調べる。
+        # Note whether a frozen profile's projects matched, for the record.
+        matched = _match_projects(directory, accounts.profiles)
+        if matched is not None and matched.frozen:
+            passed_over = matched.name
 
-    first = accounts.profiles[0]
-    if accounts.selection != "most_remaining" or len(accounts.profiles) == 1:
-        return Choice(first, "first")
+    first = active[0]
+    if accounts.selection != "most_remaining" or len(active) == 1:
+        return Choice(first, "first", passed_over=passed_over)
     if status is None:
         # 残量が分からないので、優先順位の高いものにしておく。
         # No quota to go by: take the preferred one.
-        return Choice(first, "proxy_unreachable")
+        return Choice(first, "proxy_unreachable", passed_over=passed_over)
 
     tracked = [item for item in status.get("accounts") or [] if isinstance(item, dict)]
     remaining: dict[str, float | None] = {}
-    for profile in accounts.profiles:
+    for profile in active:
         account = match_tracked_account(profile, tracked)
         remaining[profile.name] = (
             effective_remaining(
@@ -762,21 +934,122 @@ def choose_account(
     moment = time.time() if now is None else now
     entry = (recent or {}).get(str(directory.resolve()))
     if entry is not None and moment - entry["at"] < accounts.sticky_minutes * 60:
-        kept = next((p for p in accounts.profiles if p.name == entry["account"]), None)
+        # 凍結したアカウントは active に無いので、ここで自然に選び直しになる。
+        # A frozen account is not in ``active``, so it is simply chosen afresh.
+        kept = next((p for p in active if p.name == entry["account"]), None)
         if kept is not None:
             left = remaining[kept.name]
             if left is None or left >= margin:
-                return Choice(kept, "sticky", remaining)
+                return Choice(kept, "sticky", remaining, passed_over=passed_over)
     # プロキシがまだ見ていないアカウントは満タンとして扱う。低く見積もると
     # 一度も選ばれず、いつまでも観測できないままになるため。
     # An account the proxy has not seen yet counts as full: assumed low, it
     # would never be chosen, and so never be seen.
     known = {name: 1.0 if value is None else value for name, value in remaining.items()}
     best = max(known.values())
-    for profile in accounts.profiles:
+    for profile in active:
         if known[profile.name] >= best - margin:
-            return Choice(profile, "most_remaining", remaining)
-    return Choice(first, "most_remaining", remaining)  # 到達しない / unreachable
+            return Choice(profile, "most_remaining", remaining, passed_over=passed_over)
+    return Choice(first, "most_remaining", remaining, passed_over=passed_over)  # 到達しない / unreachable
+
+
+class AccountsConfigWatcher:
+    """Keep the proxy's view of the ``accounts`` section current while it runs.
+
+    The proxy reads its config once at startup, but freezing an account should
+    take effect without a restart. This re-reads the config file whenever its
+    modification time changes - only the ``accounts`` section is taken from
+    it; everything else stays as it was at startup. A file that fails to parse
+    is logged and the previous accounts are kept.
+
+    It also answers whether an account the proxy tracks belongs to a frozen
+    profile. The identities of frozen profiles come from files inside their
+    config directories, so they are cached and re-read only after the config
+    changes or ``identity_ttl`` seconds.
+
+    稼働中のプロキシが持つ ``accounts`` 節を最新に保つ。
+    プロキシは設定を起動時に1回だけ読むが、アカウントの凍結は再起動なしで効いて
+    ほしい。そのため設定ファイルの更新時刻が変わるたびに読み直す。使うのは
+    ``accounts`` 節だけで、他の節は起動時のままにする。読めない内容になっていれば
+    ログに残し、それまでの内容を使い続ける。
+    また、プロキシが追跡中のアカウントが凍結中のプロファイルのものかを判定する。
+    凍結中のプロファイルの識別子は設定ディレクトリ内のファイルから読むため、
+    設定が変わるか ``identity_ttl`` 秒が経つまではキャッシュを使う。
+    """
+
+    def __init__(
+        self,
+        config_path: Path | None,
+        accounts: AccountsConfig,
+        *,
+        identity_ttl: float = 60.0,
+    ) -> None:
+        self._path = config_path
+        self._accounts = accounts
+        self._mtime = self._stat()
+        self._identity_ttl = identity_ttl
+        #: 読み直すたびに増える番号。呼び出し側のキャッシュの鍵に使える。
+        #: Bumped on every reload; callers can key their caches on it.
+        self.version = 0
+        self._frozen_cache: tuple[int, float, list[tuple[str | None, str | None]]] | None = None
+
+    def _stat(self) -> int | None:
+        if self._path is None:
+            return None
+        try:
+            return self._path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    @property
+    def accounts(self) -> AccountsConfig:
+        """The current ``accounts`` section, re-read if the file has changed.
+
+        現在の ``accounts`` 節。ファイルが変わっていれば読み直す。
+        """
+        mtime = self._stat()
+        if mtime is not None and mtime != self._mtime:
+            # 読めても読めなくても、同じ更新時刻では二度読まない(ログを繰り返さないため)。
+            # Whether or not it parses, the same mtime is not tried twice.
+            self._mtime = mtime
+            try:
+                self._accounts = Settings.load(self._path).accounts
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning("could not re-read accounts from %s: %s", self._path, exc)
+            else:
+                self.version += 1
+                _logger.info(
+                    "accounts re-read from %s (frozen: %s)",
+                    self._path,
+                    ", ".join(p.name for p in self._accounts.profiles if p.frozen) or "none",
+                )
+        return self._accounts
+
+    def _frozen_identities(self) -> list[tuple[str | None, str | None]]:
+        accounts = self.accounts
+        now = time.time()
+        cached = self._frozen_cache
+        if cached is not None and cached[0] == self.version and now - cached[1] < self._identity_ttl:
+            return cached[2]
+        identities = [profile_identity(profile) for profile in accounts.profiles if profile.frozen]
+        self._frozen_cache = (self.version, now, identities)
+        return identities
+
+    def is_frozen(self, organization_id: str | None, account_uuid: str | None) -> bool:
+        """Whether a tracked account with these identifiers belongs to a frozen profile.
+
+        An account matching no profile at all is not frozen; nor is a frozen
+        profile whose identity cannot be read (signed out, keychain-only).
+
+        この識別子を持つ追跡中のアカウントが、凍結中のプロファイルのものか。
+        どのプロファイルにも一致しないアカウントは凍結扱いにしない。識別子を
+        読めない凍結中のプロファイル(サインアウト済み・キーチェーンのみ)も同様。
+        """
+        tracked = {"organization_id": organization_id, "account_uuid": account_uuid}
+        return any(
+            identity_matches(uuid, organization, tracked)
+            for uuid, organization in self._frozen_identities()
+        )
 
 
 def fetch_status(settings: Settings, timeout: float = _STATUS_TIMEOUT_SECONDS) -> dict[str, Any] | None:
@@ -820,6 +1093,7 @@ The account is chosen in this order:
   2. a pin made with `claude-spillway account pin`
   3. a `projects` entry in the config
   4. the account with the most quota left
+Accounts frozen with `claude-spillway account freeze` are never chosen.
 An existing CLAUDE_CONFIG_DIR is respected. Without an `accounts` section
 nothing is changed. When the chosen profile is signed in, CLAUDE_CODE_OAUTH_TOKEN,
 ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY are left out of the launch: they
@@ -861,12 +1135,16 @@ def prepare_environment(
     """
     accounts = settings.accounts
     pins = load_pins()
+    pinned = find_pin(directory, pins)
+    frozen_names = {profile.name for profile in accounts.profiles if profile.frozen}
     needs_status = (
-        len(accounts.profiles) > 1
+        len(accounts.active_profiles()) > 1
         and accounts.selection == "most_remaining"
         and not env.get(ACCOUNT_ENV_VAR)
         and not env.get(CONFIG_DIR_ENV_VAR)
-        and find_pin(directory, pins) is None
+        # 凍結中のアカウントへの固定は効かないので、残量で選ぶことになる。
+        # A pin to a frozen account does not apply, so quota decides.
+        and (pinned is None or pinned[1]["account"] in frozen_names)
         and find_project_profile(directory, accounts) is None
     )
     # ステータスの問い合わせは、残量で選ぶ場合に限る(起動を遅らせないため)。
@@ -968,6 +1246,8 @@ def launch_main(argv: list[str] | None = None) -> None:
         )
     if choice.dropped_env:
         detail += " dropped_env=" + ",".join(choice.dropped_env)
+    if choice.passed_over:
+        detail += f" passed_over_frozen={choice.passed_over}"
     _log_decision(f"cwd={directory} account={name} reason={choice.reason}{detail}")
 
     try:

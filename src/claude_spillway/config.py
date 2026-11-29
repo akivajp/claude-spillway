@@ -522,6 +522,16 @@ class AccountProfile(BaseModel):
     #: 常にこのアカウントを使うディレクトリ(fnmatchのグロブ、``~`` は展開)。
     #: そのディレクトリ自身か、いずれかの親が一致すれば該当する。
     projects: list[str] = Field(default_factory=list)
+    #: Set aside for now (``claude-spillway account freeze``): the launcher
+    #: never chooses it, a pin or ``projects`` entry naming it is passed over,
+    #: and the proxy stops checking its quota and leaves it off the status.
+    #: The profile, its sign-in and its pins are all kept, so ``account
+    #: unfreeze`` puts it straight back.
+    #: 一時的に使わない(``claude-spillway account freeze``)。起動ラッパーは選ばず、
+    #: このアカウントを指す固定や ``projects`` は無視する。プロキシはquotaの確認を
+    #: やめ、ステータスにも載せない。プロファイル・サインイン・固定はすべて残すので、
+    #: ``account unfreeze`` でそのまま元に戻る。
+    frozen: bool = False
 
 
 class AccountsConfig(BaseModel):
@@ -568,6 +578,13 @@ class AccountsConfig(BaseModel):
     #: Fableの枠であることが多い。Fableを使わないなら false にする。使い切った
     #: Fableの枠のせいで、他は余裕のあるアカウントが避けられるのを防ぐため。
     consider_fable: bool = True
+
+    def active_profiles(self) -> list[AccountProfile]:
+        """The profiles that are not frozen, in their configured order.
+
+        凍結されていないプロファイルを、設定に書いた順で返す。
+        """
+        return [profile for profile in self.profiles if not profile.frozen]
 
 
 class Settings(BaseModel):

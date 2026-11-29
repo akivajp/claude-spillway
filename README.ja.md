@@ -95,6 +95,19 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 - 残量で選んだアカウントは、そのディレクトリでは `sticky_minutes`(既定300分)のあいだ使い続けます。エディタの拡張機能は1ウィンドウで複数のプロセスを起動するため、それらを同じアカウントに揃えるためです。そのアカウントの残量が少なくなれば、期限前でも選び直します。
 - `claude-spillway account list` で、各アカウントの残量と、現在のディレクトリで選ばれるアカウントを確認できます。判断の履歴は `~/.local/share/claude-spillway/launch.log` に残ります。
 
+#### しばらく使わないアカウントを凍結する
+
+```sh
+claude-spillway account freeze team     # 凍結する
+claude-spillway account unfreeze team   # 元に戻す
+```
+
+- 凍結すると、設定のそのプロファイルに `frozen: true` が1行足されます(解除で消えます)。プロファイル・サインイン・固定はそのまま残ります。
+- 凍結中のアカウントは、起動ラッパーが選びません。そのアカウントへの固定や `projects` は無視して、次の規則で選びます。`CLAUDE_SPILLWAY_ACCOUNT` で名指しした場合はエラーになります。
+- プロキシは凍結中のアカウントのquotaを確認せず、ステータスやダッシュボードにも載せません。稼働中のプロキシは設定ファイルの変更を検知して反映するので、再起動は要りません。
+- 既に開いているセッションはそのまま動きます。凍結しても、そのアカウントの通信は止めません。
+- 最後の1つのアカウントは凍結できません。
+
 ### なぜ`/v1/messages`だけをフェイルオーバー対象にしているか
 
 フェイルオーバーの対象は実際の推論呼び出し(`POST /v1/messages`)のみです。`/v1/messages/count_tokens`やモデル一覧取得等の補助エンドポイントは、常にAnthropicへ転送され、Ollamaには一切送られません。これは意図的な設計です。Ollama Cloudの Anthropic互換シムは、未対応のエンドポイントへのリクエストを受けるとハングし、サーバーが再起動してしまうという既知の問題があり([ollama/ollama#13949](https://github.com/ollama/ollama/issues/13949))、トークン数が取れない程度では済まない影響が出るためです。
@@ -328,7 +341,7 @@ Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windo
 | `direct_models.picker.settings_path` | `~/.claude/settings.json` | `models --sync-picker` が更新する設定ファイル |
 | `direct_models.picker.behaves_as` | `claude-sonnet-5` | これらの行に対してClaude Codeが流用する、既知モデルのクライアント側の扱い |
 | `direct_models.picker.extended_context` | `[]` | 1Mトークンのコンテキストを主張させるパターン |
-| `accounts.profiles` | `[]` | 起動ラッパーが選択肢とするClaudeアカウント(`name` / `config_dir` / `projects`)。`claude-spillway account add` で追加できる |
+| `accounts.profiles` | `[]` | 起動ラッパーが選択肢とするClaudeアカウント(`name` / `config_dir` / `projects` / `frozen`)。`claude-spillway account add` で追加、`account freeze` / `unfreeze` で凍結・解除できる |
 | `accounts.selection` | `most_remaining` | `most_remaining`(余裕が最も大きいアカウント) / `first`(常に先頭) |
 | `accounts.prefer_margin_pct` | `10.0` | 最良との差がこのポイント以内なら、先に書いたアカウントを選ぶ |
 | `accounts.sticky_minutes` | `300.0` | 選んだアカウントを、同じディレクトリで使い続ける時間(分) |

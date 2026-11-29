@@ -238,6 +238,51 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Remove the pin on a directory",
         "ja": "ディレクトリへの固定を外す",
     },
+    "cli.account.freeze.help": {
+        "en": "Freeze an account: never choose it and stop watching its quota, keeping its profile and sign-in",
+        "ja": "アカウントを凍結する(選ばず、quotaの監視もやめる。プロファイルとサインインは残す)",
+    },
+    "cli.account.unfreeze.help": {
+        "en": "Unfreeze an account frozen with `account freeze`",
+        "ja": "`account freeze` で凍結したアカウントを元に戻す",
+    },
+    "cli.account.frozen": {
+        "en": "Froze account {name} (in {path}).",
+        "ja": "アカウント {name} を凍結しました({path})。",
+    },
+    "cli.account.unfrozen": {
+        "en": "Unfroze account {name} (in {path}).",
+        "ja": "アカウント {name} の凍結を解除しました({path})。",
+    },
+    "cli.account.already_frozen": {
+        "en": "Account {name} is already frozen.",
+        "ja": "アカウント {name} は既に凍結されています。",
+    },
+    "cli.account.not_frozen": {
+        "en": "Account {name} is not frozen.",
+        "ja": "アカウント {name} は凍結されていません。",
+    },
+    "cli.account.freeze_last": {
+        "en": "{name} is the only account not frozen; at least one has to stay usable.",
+        "ja": "{name} は凍結されていない最後のアカウントです。少なくとも1つは使える状態にしてください。",
+    },
+    "cli.account.frozen_pins": {
+        "en": "These projects / pins are kept, but passed over while it is frozen: {paths}",
+        "ja": "次のプロジェクト・固定は残しますが、凍結中は無視します: {paths}",
+    },
+    "cli.account.frozen_note": {
+        "en": "A running proxy picks this up by itself; sessions already open are not affected.",
+        "ja": "稼働中のプロキシは自動で反映します。既に開いているセッションには影響しません。",
+    },
+    "cli.account.pin_frozen": {
+        "en": "Account {name} is frozen: the pin takes effect once it is unfrozen.",
+        "ja": "アカウント {name} は凍結中です。固定は凍結を解除してから効きます。",
+    },
+    "cli.account.frozen_mark": {"en": "frozen", "ja": "凍結中"},
+    "cli.account.reason.all_frozen": {
+        "en": "every account is frozen",
+        "ja": "すべてのアカウントが凍結中",
+    },
     "cli.account.path": {
         "en": "Directory to act on (default: the current directory)",
         "ja": "対象のディレクトリ(デフォルト: 現在のディレクトリ)",

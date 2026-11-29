@@ -12,6 +12,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from importlib import resources
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -28,7 +29,7 @@ from .backends import ProxyBackends, to_streaming_response
 from .config import Settings
 from .i18n import get_language, negotiate_language, set_language, supported_languages, t
 from .models import DirectModelRegistry
-from .profiles import profile_names_by_account
+from .profiles import AccountsConfigWatcher, profile_names_by_account
 from .quota import (
     OLLAMA_PAYMENT_RETRY_SECONDS,
     BackendMode,
@@ -287,12 +288,30 @@ def _account_status(account: Account, label: str) -> dict[str, object]:
     }
 
 
-def create_app(settings: Settings, backends: ProxyBackends | None = None) -> FastAPI:
+def create_app(
+    settings: Settings,
+    backends: ProxyBackends | None = None,
+    *,
+    config_path: Path | None = None,
+) -> FastAPI:
     """Build the app. ``backends`` is exposed so tests can inject a mock.
 
+    ``config_path`` is the file ``settings`` came from. When given, its
+    ``accounts`` section is re-read as it changes, so freezing an account takes
+    effect without a restart.
+
     アプリを構築する。``backends`` はテストからモック注入するために公開している。
+    ``config_path`` は ``settings`` の読み込み元のファイル。指定すると、その
+    ``accounts`` 節を変更のたびに読み直す(アカウントの凍結が再起動なしで効く)。
     """
     backends = backends or ProxyBackends(settings)
+    # 凍結されたアカウントの判定と、プロファイル名の表示に使う最新の accounts 節。
+    # The live accounts section: for frozen accounts, and for the names shown.
+    accounts_watcher = AccountsConfigWatcher(config_path, settings.accounts)
+
+    def _is_frozen(account: Account) -> bool:
+        return accounts_watcher.is_frozen(account.organization_id, account.account_uuid)
+
     routing = settings.routing
     # 未知のポリシー名は既定(anthropic_first)に倒す。設定ミスで起動できなく
     # なるより、従来どおりの安全側で動く方が望ましい。
@@ -352,7 +371,7 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
     # Name-based (direct) routing is independent of quota-based routing.
     # The registry is shared between the proxy and the background refresh.
     direct_models = DirectModelRegistry(settings.direct_models)
-    recovery_probe = RecoveryProbe(settings, backends, accounts, direct_models)
+    recovery_probe = RecoveryProbe(settings, backends, accounts, direct_models, skip_account=_is_frozen)
 
     @asynccontextmanager
     async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -392,13 +411,16 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
     names_cache: dict[str, object] = {"key": None, "at": 0.0, "names": {}}
 
     def _profile_names(tracked: list[dict[str, object]]) -> dict[str, str]:
-        if not settings.accounts.profiles or not tracked:
+        current_accounts = accounts_watcher.accounts
+        if not current_accounts.profiles or not tracked:
             return {}
-        key = tuple(item["id"] for item in tracked)
+        # 設定を読み直したら(版が変わったら)名前も引き直す。
+        # A re-read config (a new version) means the names are looked up again.
+        key = (accounts_watcher.version, *(item["id"] for item in tracked))
         now = time.time()
         if names_cache["key"] != key or now - float(names_cache["at"]) > _PROFILE_NAMES_TTL_SECONDS:  # type: ignore[arg-type]
             names_cache.update(
-                key=key, at=now, names=profile_names_by_account(settings.accounts, tracked)
+                key=key, at=now, names=profile_names_by_account(current_accounts, tracked)
             )
         return names_cache["names"]  # type: ignore[return-value]
 
@@ -424,10 +446,12 @@ def create_app(settings: Settings, backends: ProxyBackends | None = None) -> Fas
         tracker = current.tracker
         ollama_snapshot = accounts.ollama_snapshot
         stats = backends.ollama_stats
+        # 凍結中のアカウントは監視の対象外なので、一覧に載せない。
+        # Frozen accounts are not being watched, so they are left off the list.
         tracked = [
             _account_status(account, accounts.label(account))
             for account in accounts.accounts
-            if account.identified
+            if account.identified and not _is_frozen(account)
         ]
         # 設定でアカウントに名前が付いていれば、識別子の断片の代わりにそれを表示する。
         # Where the config names an account, show that instead of an identifier's head.

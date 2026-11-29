@@ -112,6 +112,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     account_add.add_argument("--no-login", action="store_true", help=t("cli.account.add.no_login"))
     account_unpin = account_commands.add_parser("unpin", help=t("cli.account.unpin.help"))
     account_unpin.add_argument("--path", type=Path, default=None, help=t("cli.account.path"))
+    # 一時的に使わないアカウントの凍結と、その解除。設定とサインインは残す。
+    # Setting an account aside for a while, and bringing it back; the profile
+    # and its sign-in are kept.
+    account_freeze = account_commands.add_parser("freeze", help=t("cli.account.freeze.help"))
+    account_freeze.add_argument("name", help=t("cli.account.pin.name"))
+    account_freeze.add_argument("-c", "--config", type=Path, default=None, help=t("cli.login.config"))
+    account_unfreeze = account_commands.add_parser("unfreeze", help=t("cli.account.unfreeze.help"))
+    account_unfreeze.add_argument("name", help=t("cli.account.pin.name"))
+    account_unfreeze.add_argument("-c", "--config", type=Path, default=None, help=t("cli.login.config"))
 
     return parser
 
@@ -189,7 +198,7 @@ def _run_serve(args: argparse.Namespace) -> None:
 
     from .server import run_server
 
-    run_server(settings)
+    run_server(settings, config_path=config_path)
 
 
 def _load_settings(config_path: Path | None) -> Settings:
@@ -617,6 +626,59 @@ def _run_account_add(args: argparse.Namespace) -> None:
     console.print(t("cli.account.add.next"))
 
 
+def _run_account_freeze(args: argparse.Namespace, frozen: bool) -> None:
+    """``claude-spillway account freeze|unfreeze NAME``: set an account aside, or bring it back.
+
+    Only the profile's ``frozen`` line in the config changes. A running proxy
+    notices the edit by itself; the launcher reads the config at every start.
+
+    ``claude-spillway account freeze|unfreeze NAME``: アカウントの凍結と解除。
+    変わるのは設定ファイル中のそのプロファイルの ``frozen`` の行だけである。
+    稼働中のプロキシは変更を自分で検知し、起動ラッパーは起動のたびに設定を読む。
+    """
+    from . import profiles
+
+    name: str = args.name
+    config_path = resolve_config_path(args.config)
+    if config_path is None or not config_path.exists():
+        console.print(f"[yellow]{t('cli.account.not_configured')}[/yellow]")
+        raise SystemExit(1)
+    settings = Settings.load(config_path)
+    accounts = settings.accounts
+    profile = next((p for p in accounts.profiles if p.name == name), None)
+    if profile is None:
+        known = ", ".join(p.name for p in accounts.profiles) or "-"
+        console.print(f"[red]{t('cli.account.unknown', name=name, known=known)}[/red]")
+        raise SystemExit(2)
+    if profile.frozen == frozen:
+        console.print(t("cli.account.already_frozen" if frozen else "cli.account.not_frozen", name=name))
+        return
+    if frozen and len(accounts.active_profiles()) == 1:
+        # 最後の1つまで凍結すると、起動ラッパーは何も選べなくなる。
+        # Freezing the last one would leave the launcher nothing to choose.
+        console.print(f"[red]{t('cli.account.freeze_last', name=name)}[/red]")
+        raise SystemExit(2)
+
+    original = config_path.read_text(encoding="utf-8")
+    try:
+        new_text = profiles.set_frozen_in_config_text(original, name, frozen)
+    except profiles.ConfigEditError as exc:
+        console.print(f"[red]{t('cli.account.add.config_failed', path=config_path, error=exc)}[/red]")
+        raise SystemExit(1) from exc
+    backup = profiles.write_config_with_backup(config_path, new_text)
+    console.print(t("cli.account.frozen" if frozen else "cli.account.unfrozen", name=name, path=config_path))
+    if backup is not None:
+        console.print(f"[dim]{t('cli.models.picker.backup', path=backup)}[/dim]")
+    if frozen:
+        # 凍結中のアカウントを指す固定は残すが、効かないことを知らせる。
+        # Pins to the account are kept, but say that they no longer apply.
+        pinned = [d for d, pin in profiles.load_pins().items() if pin["account"] == name]
+        if pinned or profile.projects:
+            listed = ", ".join([*profile.projects, *(profiles.abbreviate_home(Path(d)) for d in pinned)])
+            console.print(f"[dim]{t('cli.account.frozen_pins', paths=listed)}[/dim]")
+        console.print(f"[dim]{t('cli.account.frozen_note')}[/dim]")
+
+
 def _run_account(args: argparse.Namespace) -> None:
     """``claude-spillway account``: show or pin the account a directory uses.
 
@@ -630,6 +692,9 @@ def _run_account(args: argparse.Namespace) -> None:
 
     if args.account_command in ("add", "append"):
         _run_account_add(args)
+        return
+    if args.account_command in ("freeze", "unfreeze"):
+        _run_account_freeze(args, frozen=args.account_command == "freeze")
         return
 
     directory = (args.path or Path.cwd()).expanduser().resolve()
@@ -654,6 +719,9 @@ def _run_account(args: argparse.Namespace) -> None:
         key = "cli.account.pinned_once" if args.once else "cli.account.pinned"
         console.print(t(key, path=directory, name=args.name))
         console.print(f"[dim]{t('cli.account.pin_saved', path=profiles.pins_path())}[/dim]")
+        if any(p.name == args.name and p.frozen for p in accounts.profiles):
+            # 固定はできるが、凍結中は効かない / pinned, but it will not apply while frozen
+            console.print(f"[yellow]{t('cli.account.pin_frozen', name=args.name)}[/yellow]")
         return
 
     # list: 各プロファイルの残量と、このディレクトリで選ばれるアカウントを表示する。
@@ -696,8 +764,16 @@ def _run_account(args: argparse.Namespace) -> None:
             else None
         )
         chosen = choice.profile is not None and choice.profile.name == profile.name
+        if chosen:
+            label = f"[bold green]{profile.name} *[/bold green]"
+        elif profile.frozen:
+            # 凍結中: 選ばれず、プロキシも残量を確認しない(数値は出ない)。
+            # Frozen: never chosen, and the proxy does not check it (no numbers).
+            label = f"[dim]{profile.name} ({t('cli.account.frozen_mark')})[/dim]"
+        else:
+            label = profile.name
         table.add_row(
-            f"[bold green]{profile.name} *[/bold green]" if chosen else profile.name,
+            label,
             profile.config_dir,
             # 組織IDは先頭だけを示す(照合できているかの確認用)。
             # Only the head of the organization ID: enough to see it was found.

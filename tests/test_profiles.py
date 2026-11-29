@@ -657,3 +657,211 @@ def test_the_fable_allowance_can_decide_between_accounts(tmp_path: Path) -> None
 
     without = choose_account(_accounts(tmp_path, consider_fable=False), tmp_path, {}, status, {}, _NOW)
     assert without.profile is not None and without.profile.name == "personal"
+
+
+# ----------------------------------------------------------------------
+# 凍結 / frozen accounts
+# ----------------------------------------------------------------------
+
+
+def _with_team_frozen(tmp_path: Path, **overrides: object) -> AccountsConfig:
+    """``team`` を凍結した2プロファイル構成。 / The two profiles, ``team`` frozen."""
+    accounts = _accounts(tmp_path, **overrides)
+    accounts.profiles[1].frozen = True
+    return accounts
+
+
+def test_a_frozen_account_is_never_chosen_by_quota(tmp_path: Path) -> None:
+    """残量が多くても、凍結中のアカウントは選ばれないこと。
+
+    A frozen account is skipped however much it has left.
+    """
+    choice = choose_account(
+        _with_team_frozen(tmp_path), tmp_path, {}, _status(0.9, 0.0), {}, now=_NOW
+    )
+    assert choice.profile is not None and choice.profile.name == "personal"
+    # 残る候補が1つなら、残量を見ずに先頭として選ぶ / one candidate left: no quota needed
+    assert choice.reason == "first"
+
+
+def test_a_pin_to_a_frozen_account_is_passed_over(tmp_path: Path) -> None:
+    """凍結中のアカウントへの固定は無視され、何を無視したかが記録されること。
+
+    The pin stays, but the choice falls through to the next rule.
+    """
+    pins = {str(tmp_path.resolve()): {"account": "team"}}
+    choice = choose_account(_with_team_frozen(tmp_path), tmp_path, {}, None, pins, now=_NOW)
+    assert choice.profile is not None and choice.profile.name == "personal"
+    assert choice.passed_over == "team"
+
+
+def test_projects_of_a_frozen_account_do_not_apply(tmp_path: Path) -> None:
+    """凍結中のプロファイルの ``projects`` は効かないこと。
+
+    A frozen profile's ``projects`` entry is passed over too.
+    """
+    work = tmp_path / "work" / "repo"
+    work.mkdir(parents=True)
+    choice = choose_account(_with_team_frozen(tmp_path), work, {}, None, {}, now=_NOW)
+    assert choice.profile is not None and choice.profile.name == "personal"
+    assert choice.passed_over == "team"
+
+
+def test_naming_a_frozen_account_is_an_error(tmp_path: Path) -> None:
+    """環境変数で凍結中のアカウントを名指ししたら、別のものに替えず断ること。
+
+    Named outright, a frozen account is refused rather than replaced.
+    """
+    with pytest.raises(profiles.FrozenAccountError):
+        choose_account(
+            _with_team_frozen(tmp_path), tmp_path, {ACCOUNT_ENV_VAR: "team"}, None, {}, now=_NOW
+        )
+
+
+def test_a_recent_choice_of_a_frozen_account_is_dropped(tmp_path: Path) -> None:
+    """直近に選んだアカウントが凍結されたら、期限内でも選び直すこと。
+
+    A sticky choice does not outlive the account being frozen.
+    """
+    accounts = _accounts(tmp_path)
+    accounts.profiles.append(
+        AccountProfile(name="spare", config_dir=str(tmp_path / "spare"), organization_id="org-s")
+    )
+    accounts.profiles[1].frozen = True
+    recent = {str(tmp_path.resolve()): {"account": "team", "at": _NOW - 60}}
+    choice = choose_account(accounts, tmp_path, {}, _status(0.5, 0.0), {}, now=_NOW, recent=recent)
+    assert choice.profile is not None and choice.profile.name != "team"
+    assert choice.reason == "most_remaining"
+
+
+def test_nothing_is_chosen_when_every_account_is_frozen(tmp_path: Path) -> None:
+    """すべて凍結中なら、何も変えないこと。 / With everything frozen, nothing changes."""
+    accounts = _with_team_frozen(tmp_path)
+    accounts.profiles[0].frozen = True
+    choice = choose_account(accounts, tmp_path, {}, None, {}, now=_NOW)
+    assert choice.profile is None and choice.reason == "all_frozen"
+
+
+_ACCOUNTS_CONFIG = """\
+listen:
+  port: 8787
+
+accounts:
+  # 個人用 / personal
+  profiles:
+    - name: default
+      config_dir: ~/.claude
+    - config_dir: ~/.claude-profiles/team  # 案件用 / for the client
+      name: team
+      projects:
+        - ~/work/*
+  selection: most_remaining
+"""
+
+
+def test_freezing_edits_only_the_frozen_line() -> None:
+    """凍結は ``frozen: true`` を1行足すだけで、解除すると元の文面に戻ること。
+
+    Comments survive, and ``name`` need not be on the dash line.
+    """
+    frozen = profiles.set_frozen_in_config_text(_ACCOUNTS_CONFIG, "team", True)
+    assert "    - config_dir: ~/.claude-profiles/team  # 案件用 / for the client\n      frozen: true\n" in frozen
+    import yaml
+
+    loaded = Settings.model_validate(yaml.safe_load(frozen))
+    assert [p.frozen for p in loaded.accounts.profiles] == [False, True]
+    assert profiles.set_frozen_in_config_text(frozen, "team", False) == _ACCOUNTS_CONFIG
+
+
+def test_freezing_an_unknown_profile_is_refused() -> None:
+    """設定に無い名前は、推測せずに断ること。 / An unknown name is refused."""
+    with pytest.raises(profiles.ConfigEditError):
+        profiles.set_frozen_in_config_text(_ACCOUNTS_CONFIG, "nobody", True)
+
+
+def test_account_freeze_and_unfreeze(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``account freeze`` / ``unfreeze`` が設定を書き換え、最後の1つの凍結は断ること。
+
+    The commands edit the config; freezing the last usable account is refused.
+    """
+    import sys
+
+    from claude_spillway import cli
+
+    monkeypatch.setattr(profiles, "user_data_dir", lambda: tmp_path / "data")
+    config = tmp_path / "config.yaml"
+    config.write_text(_ACCOUNTS_CONFIG, encoding="utf-8")
+
+    def run(*argv: str) -> None:
+        monkeypatch.setattr(sys, "argv", ["claude-spillway", "account", *argv, "-c", str(config)])
+        cli.main()
+
+    def frozen_flags() -> list[bool]:
+        return [p.frozen for p in Settings.load(config).accounts.profiles]
+
+    run("freeze", "team")
+    assert frozen_flags() == [False, True]
+    with pytest.raises(SystemExit):
+        run("freeze", "default")
+    assert frozen_flags() == [False, True]
+    run("unfreeze", "team")
+    assert config.read_text(encoding="utf-8") == _ACCOUNTS_CONFIG
+
+
+async def test_the_proxy_stops_watching_a_frozen_account(tmp_path: Path) -> None:
+    """凍結を設定ファイルに書けば、再起動なしでステータスとquotaの確認から外れること。
+
+    The running proxy re-reads the accounts section when the file changes.
+    """
+    import os
+
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "accounts:\n  profiles:\n"
+        f"    - name: personal\n      config_dir: {tmp_path / 'personal'}\n      organization_id: org-p\n"
+        f"    - name: team\n      config_dir: {tmp_path / 'team'}\n      organization_id: org-t\n",
+        encoding="utf-8",
+    )
+    settings = Settings.load(config)
+    usage_calls: list[str] = []
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/oauth/usage":
+            usage_calls.append(request.headers.get("authorization", ""))
+            return httpx.Response(404, json={})
+        return httpx.Response(
+            200,
+            headers={
+                "anthropic-ratelimit-unified-5h-utilization": "0.3",
+                "anthropic-organization-id": "org-t",
+            },
+            json={"id": "msg"},
+        )
+
+    backends = ProxyBackends(
+        settings,
+        anthropic_transport=httpx.MockTransport(anthropic_handler),
+        ollama_transport=httpx.MockTransport(lambda request: httpx.Response(404)),
+    )
+    app = create_app(settings, backends=backends, config_path=config)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await client.post(
+            "/v1/messages",
+            json={"model": "claude-opus-4", "messages": []},
+            headers={"authorization": "Bearer t"},
+        )
+        assert [a["name"] for a in (await client.get("/_spillway/status")).json()["accounts"]] == ["team"]
+
+        config.write_text(profiles.set_frozen_in_config_text(config.read_text(), "team", True))
+        # 更新時刻の刻みが粗い環境でも変更として検知されるよう、時刻を進めておく。
+        # Push the mtime forward, for filesystems with a coarse clock.
+        stat = config.stat()
+        os.utime(config, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10_000_000_000))
+
+        assert (await client.get("/_spillway/status")).json()["accounts"] == []
+        usage_calls.clear()
+        await app.state.recovery_probe._probe_once()
+        assert usage_calls == []
+    await app.state.recovery_probe.stop()
+    await backends.aclose()

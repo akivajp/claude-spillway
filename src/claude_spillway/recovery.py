@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 
 import httpx
 
@@ -65,8 +66,12 @@ class RecoveryProbe:
         backends: ProxyBackends,
         accounts: AccountRegistry,
         direct_models: DirectModelRegistry | None = None,
+        skip_account: Callable[[Account], bool] | None = None,
     ) -> None:
         self._settings = settings
+        #: 確認を飛ばすアカウントの判定(凍結中のアカウント)。省略時は全アカウントを確認する。
+        #: Tells which accounts not to check (frozen ones). Left out, every account is checked.
+        self._skip_account = skip_account
         self._backends = backends
         #: アカウントの台帳。Anthropicのquotaはアカウントごとに確認し、Ollamaの
         #: 状態は台帳を通じて全アカウントへ伝える。
@@ -208,6 +213,10 @@ class RecoveryProbe:
         await self._refresh_ollama_usage()
         for account in self._accounts.accounts:
             if not account.captured_headers:
+                continue
+            if self._skip_account is not None and self._skip_account(account):
+                # 凍結中のアカウントには問い合わせない(控えた認証情報も使わない)。
+                # A frozen account is not asked about (its captured credential unused).
                 continue
             try:
                 await self._probe_account(account)
