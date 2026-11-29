@@ -23,8 +23,14 @@ jobs:
     permissions:
       # OIDCトークンの発行に必要 / required to mint the OIDC token
       id-token: write
+      # GitHub Releaseの作成に必要 / required to create the GitHub Release
+      contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          # リリースノートに前のタグからのコミットを並べるため、履歴とタグをすべて取得する
+          # Full history and tags, to list the commits since the previous tag
+          fetch-depth: 0
 
       - name: Install uv
         # setup-uv は v8 以降 v10 のような浮動メジャータグを publish していないため正確に指定する
@@ -47,3 +53,36 @@ jobs:
 
       - name: Publish to PyPI
         run: uv publish --trusted-publishing always
+
+      # PyPIへの公開に成功したら、同じタグのGitHub Releaseを作る(手作業での作り忘れを防ぐ)。
+      # 本文は前のタグからのコミットの件名。直接mainへコミットする運用のため、
+      # PRから作る --generate-notes ではほぼ空になる。手で書いた本文にしたい場合は、
+      # 後から gh release edit で差し替える。既にリリースがあれば何もしない。
+      # Once PyPI has it, create the GitHub Release for the same tag, so it is
+      # never forgotten. The body lists the commit subjects since the previous
+      # tag: commits go straight to main, so the PR-based --generate-notes would
+      # be nearly empty. Replace it with gh release edit for hand-written notes.
+      # An existing release is left alone.
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release $TAG already exists"
+            exit 0
+          fi
+          # 直前のバージョンのタグ(このタグ自身は除く) / the previous version tag
+          previous=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+          range=${previous:+$previous..}$TAG
+          {
+            echo "## Changes"
+            echo
+            git log --reverse --no-merges --format='- %s' "$range" | grep -v '^- Bump version' || true
+            if [ -n "$previous" ]; then
+              echo
+              echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/$previous...$TAG"
+            fi
+          } > release-notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file release-notes.md dist/*
