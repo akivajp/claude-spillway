@@ -15,7 +15,7 @@ from importlib import resources
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from .accounts import (
     ORGANIZATION_HEADER,
@@ -228,6 +228,30 @@ def _rewrite_model(body: bytes, model: str) -> bytes:
     data = json.loads(body)
     data["model"] = model
     return json.dumps(data).encode("utf-8")
+
+
+def _from_another_web_page(request: Request) -> bool:
+    """Whether a browser sent this on behalf of a page the proxy did not serve.
+
+    Requests sent to Ollama carry the API key from the config, so without this
+    any page open in a browser on this machine could spend its quota: a
+    ``text/plain`` POST is sent without asking first. Browsers put an
+    ``Origin`` on such a request; Claude Code sends none.
+
+    ブラウザが、このプロキシのものではないページのために送ったリクエストかどうか。
+    Ollamaへ送るリクエストには設定のAPIキーが付く。この確認が無いと、この機械の
+    ブラウザで開いているどのページからでも、その枠を使えてしまう(``text/plain`` の
+    POSTは事前確認なしに送られるため)。ブラウザはそうしたリクエストに ``Origin`` を
+    付ける。Claude Codeは付けない。
+    """
+    origin = request.headers.get("origin")
+    if origin is None:
+        return False
+    if origin == "null":
+        # サンドボックス化されたiframeなど / a sandboxed iframe, for one
+        return True
+    scheme, _, host = origin.lower().partition("://")
+    return scheme in ("http", "https") and host != request.headers.get("host", "").lower()
 
 
 def _anthropic_status(tracker: QuotaTracker) -> dict[str, object]:
@@ -585,7 +609,19 @@ def create_app(
         "/{full_path:path}",
         methods=["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"],
     )
-    async def proxy(full_path: str, request: Request) -> StreamingResponse:
+    async def proxy(full_path: str, request: Request) -> Response:
+        if _from_another_web_page(request):
+            logger.warning("refused a request sent by a web page (origin %r)", request.headers["origin"])
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "permission_error",
+                        "message": "claude-spillway does not accept requests from other web pages",
+                    },
+                },
+                status_code=403,
+            )
         body = await request.body()
         header_map = {k.lower(): v for k, v in request.headers.items()}
 

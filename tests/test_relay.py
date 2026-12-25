@@ -209,3 +209,39 @@ async def test_concurrent_requests_with_a_new_key_of_a_known_organization(settin
         assert await send("other") == 200
         assert await asyncio.gather(send("new"), send("new")) == [200, 200]
     assert len(app.state.accounts.accounts) == 2
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "http://127.0.0.1:9999", "null"])
+@pytest.mark.parametrize("model", ["glm-test", "claude-sonnet-5"])
+async def test_requests_from_other_web_pages_are_refused(settings: Settings, origin: str, model: str) -> None:
+    # text/plain のPOSTはプリフライト無しで届くため、開いているだけのページから
+    # OllamaのAPIキーの枠を使えてしまう。
+    # A text/plain POST needs no preflight, so any open page could spend the Ollama key's quota.
+    reached: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        reached.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    client, _, _ = _client(settings, upstream, upstream)
+    async with client:
+        reply = await client.post(
+            "/v1/messages",
+            content=f'{{"model": "{model}"}}',
+            headers={"content-type": "text/plain", "origin": origin},
+        )
+    assert reply.status_code == 403
+    assert reply.json()["error"]["type"] == "permission_error"
+    assert reached == []
+
+
+@pytest.mark.parametrize("origin", [None, _BASE, "chrome-extension://abc"])
+async def test_requests_not_from_another_web_page_pass(settings: Settings, origin: str | None) -> None:
+    client, _, _ = _client(settings, lambda _: httpx.Response(200, json={}))
+    async with client:
+        reply = await client.post(
+            "/v1/messages",
+            json={"model": "claude-sonnet-5"},
+            headers={} if origin is None else {"origin": origin},
+        )
+    assert reply.status_code == 200
