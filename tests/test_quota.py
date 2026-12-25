@@ -606,6 +606,33 @@ def test_burn_rate_stays_with_weighted_anthropic_at_parity() -> None:
     assert tracker.mode is BackendMode.ANTHROPIC
 
 
+def test_burn_rate_does_not_flip_back_and_forth_near_parity() -> None:
+    """拮抗している間は往復せず、差が付いてからAnthropicへ戻ること。
+
+    送り先が変わるたびにプロンプトのキャッシュが無駄になる。リセット時刻が不明なら、
+    比べる値は残量そのもの(Anthropicは重み1.1を掛けたもの)になる。
+
+    Near parity must not bounce traffic between the two: every switch throws the
+    prompt cache away. It returns once Anthropic is ahead by the margin.
+    """
+    tracker = QuotaTracker(
+        fallback_threshold_pct=10.0,
+        recovery_threshold_pct=20.0,
+        policy=RoutingPolicy.BURN_RATE_BALANCE,
+        anthropic_priority_weight=1.1,
+        balance_margin_pct=10.0,
+    )
+    # 0.70 × 1.1 = 0.77 < 0.78: Ollamaへ / moves to Ollama
+    tracker.observe_ollama(_ollama(session=0.22, weekly=0.0))
+    tracker.observe(_anthropic_with_resets(0.30, None, 0.1, None))
+    assert tracker.mode is BackendMode.FALLBACK
+    # Ollamaを使った分だけ減って 0.76。わずかな逆転では戻らない
+    # Ollama's own use takes it to 0.76; that little is no reason to go back
+    assert tracker.observe_ollama(_ollama(session=0.24, weekly=0.0)) is BackendMode.FALLBACK
+    # 0.69 × 1.1 = 0.759 < 0.77: 10%の差が付いたら戻る / ahead by the margin
+    assert tracker.observe_ollama(_ollama(session=0.31, weekly=0.0)) is BackendMode.ANTHROPIC
+
+
 def test_burn_rate_ignores_unknown_reset_times_rather_than_panic() -> None:
     """Anthropic側もリセット時刻が不明なら、Ollamaと同じく最大見積もりになる。
 

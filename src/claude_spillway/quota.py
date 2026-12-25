@@ -1328,15 +1328,15 @@ class QuotaTracker:
             return None
 
         anthropic *= self._anthropic_weight
-        # マージン(ヒステリシス)を効かせ、拮抗した状態での振動を防ぐ。
-        # Apply the margin so near-parity does not make the mode oscillate.
+        # Ollamaへ移るときは重みだけで決める。戻るときはマージン分の差を求め、
+        # 拮抗した状態での振動(切り替えのたびにプロンプトのキャッシュが無駄になる)を防ぐ。
+        # The weight alone decides when to leave Anthropic. Coming back takes a
+        # lead of the margin, so near-parity does not make the mode oscillate
+        # (every switch throws the prompt cache away).
         if self.mode is BackendMode.ANTHROPIC:
-            current, other, other_mode = anthropic, ollama, BackendMode.FALLBACK
-        else:
-            current, other, other_mode = ollama, anthropic, BackendMode.ANTHROPIC
-        if current >= other * (1.0 + self._balance_margin):
-            return self.mode
-        return other_mode if other > current else self.mode
+            return BackendMode.FALLBACK if ollama > anthropic else self.mode
+        lead = ollama * (1.0 + self._balance_margin)
+        return BackendMode.ANTHROPIC if anthropic >= lead else self.mode
 
     def _burn_rate(
         self,

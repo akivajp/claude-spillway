@@ -266,7 +266,9 @@ neither is critical:
   reading — so the unknown never manufactures urgency. `anthropic_priority_weight`
   (default 1.1) leans the comparison toward the Claude subscription you are
   already paying for; at parity it wins, and it needs to be ~9% worse before
-  traffic moves to Ollama. Use it as a safety valve when one side is burning
+  traffic moves to Ollama. It moves back once Anthropic is ahead by
+  `balance_margin_pct`. Like `weekly_balance`, it only acts while both short
+  windows are comfortable. Use it as a safety valve when one side is burning
   quota faster than its reset will allow.
 - `most_headroom` — compare each side by its tightest window and prefer the
   roomier one. A backend can only be used until the first of its windows runs
@@ -276,18 +278,17 @@ neither is critical:
   `anthropic_priority_weight` and `balance_margin_pct` apply as they do to the
   other policies. The Fable-only weekly allowance is not part of the comparison
 
-Two guards apply under every policy:
+Three rules come before every policy, in this order:
 
-- **Ollama exhaustion.** Never fail over into an Ollama account that is itself
-  nearly out (`ollama_min_remaining_pct`) — that trades one dead end for another.
-- **Reverse failover.** Ollama Cloud can get slow or fail outright when a model
-  is busy. After `ollama_failure_threshold` consecutive failures, traffic goes
-  back to Anthropic provided its 5-hour window still has
-  `reverse_failover_min_5h_pct` left to serve with, and Ollama is left alone for
-  `reverse_failover_cooldown_seconds`.
-
-A hard guard outranks both: if Anthropic drops below
-`quota.fallback_threshold_pct`, traffic fails over regardless of policy.
+1. **Reverse failover.** Ollama Cloud can get slow or fail outright when a model
+   is busy. After `ollama_failure_threshold` consecutive failures, traffic goes
+   back to Anthropic provided its 5-hour window still has
+   `reverse_failover_min_5h_pct` left to serve with, and Ollama is left alone for
+   `reverse_failover_cooldown_seconds`.
+2. **Ollama exhaustion.** Never fail over into an Ollama account that is itself
+   nearly out (`ollama_min_remaining_pct`), unless Anthropic has even less left.
+3. **Failover.** If Anthropic drops below `quota.fallback_threshold_pct`,
+   traffic goes to Ollama.
 
 ## Using an Ollama model on purpose
 
