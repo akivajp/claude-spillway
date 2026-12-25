@@ -5,9 +5,10 @@ Anthropic / Ollama Cloud への実際のHTTP転送を担当するモジュール
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
@@ -83,6 +84,70 @@ OLLAMA_SESSION_COOKIE_NAME = "__Secure-session"
 #: 数分止まることがあるため。プロキシ自身の読み取り(quota・モデル一覧)は、
 #: クライアントの短い既定値のまま使う。
 _RELAY_TIMEOUT = httpx.Timeout(120.0, read=600.0)
+
+#: A client that gives up on Ollama after waiting this long counts as a failure
+#: of Ollama. Claude Code's own timeout can run out before the read timeout
+#: above, so a hung Ollama would otherwise never be counted. Giving up sooner is
+#: taken as the user pressing Esc, which says nothing about Ollama.
+#: Ollamaの応答をこの秒数以上待った末にクライアントが諦めた場合は、Ollamaの失敗と
+#: 数える。Claude Code側の時間切れが上の読み取りタイムアウトより先に来ることが
+#: あり、数えないと無応答のOllamaを検知できないため。それより早い切断は利用者が
+#: Escを押したものとみなす(Ollamaの調子とは関係が無い)。
+_ABANDONED_AS_FAILURE_SECONDS = 120.0
+
+
+class ClientGoneError(Exception):
+    """The client hung up before the upstream started to answer.
+
+    上流が応答を始める前に、クライアントが接続を切った。
+    """
+
+
+async def _wait_for_disconnect(receive: Callable[[], Awaitable[MutableMapping[str, Any]]]) -> None:
+    """Return once the client has disconnected (its body must be read already).
+
+    クライアントが切断したら戻る(本文は読み終えていること)。
+    """
+    while (await receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _send_while_connected(
+    client: httpx.AsyncClient, upstream_request: httpx.Request, request: Request
+) -> httpx.Response:
+    """Send ``upstream_request``, giving up if the client hangs up meanwhile.
+
+    Once a reply has started, the streaming response notices a disconnect by
+    itself. Before that nothing watches the client, and an interrupted request
+    would go on using quota for a reply nobody reads.
+
+    ``upstream_request`` を送る。応答を待つ間にクライアントが切断したら取りやめる。
+    応答が始まった後の切断はストリーミング応答が自分で検知する。始まる前は誰も
+    クライアントを見ていないため、中断されたリクエストが、誰も読まない応答のために
+    枠を使い続けてしまう。
+
+    Raises:
+        ClientGoneError: The client disconnected first. / 先にクライアントが切断した。
+    """
+    sending = asyncio.ensure_future(client.send(upstream_request, stream=True))
+    watching = asyncio.ensure_future(_wait_for_disconnect(request.receive))
+    delivered = False
+    try:
+        await asyncio.wait({sending, watching}, return_when=asyncio.FIRST_COMPLETED)
+        if not sending.done():
+            raise ClientGoneError
+        response = sending.result()
+        delivered = True
+        return response
+    finally:
+        watching.cancel()
+        if not delivered:
+            sending.cancel()
+        results = await asyncio.gather(sending, watching, return_exceptions=True)
+        if not delivered and isinstance(results[0], httpx.Response):
+            # 取り消しと入れ違いに応答が届いていた。接続を返しておく。
+            # The reply arrived just as it was being called off; free the connection.
+            await results[0].aclose()
 
 
 def _filter_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
@@ -260,7 +325,7 @@ class ProxyBackends:
             content=body,
             timeout=_RELAY_TIMEOUT,
         )
-        response = await self._anthropic_client.send(upstream_request, stream=True)
+        response = await _send_while_connected(self._anthropic_client, upstream_request, request)
         snapshot = parse_quota_headers(response.headers)
         return response, snapshot
 
@@ -406,8 +471,14 @@ class ProxyBackends:
             content=payload,
             timeout=_RELAY_TIMEOUT,
         )
+        started_at = time.monotonic()
         try:
-            response = await self._ollama_client.send(upstream_request, stream=True)
+            response = await _send_while_connected(self._ollama_client, upstream_request, request)
+        except ClientGoneError:
+            waited = time.monotonic() - started_at
+            if waited >= _ABANDONED_AS_FAILURE_SECONDS:
+                self.ollama_stats.record_failure(f"no answer in {waited:.0f} seconds", direct=direct)
+            raise
         except httpx.HTTPError as exc:
             self.ollama_stats.record_failure(str(exc), direct=direct)
             raise

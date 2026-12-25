@@ -26,7 +26,7 @@ from .accounts import (
     parse_account_uuid,
     save_state,
 )
-from .backends import ProxyBackends, to_streaming_response
+from .backends import ClientGoneError, ProxyBackends, to_streaming_response
 from .config import Settings
 from .i18n import get_language, negotiate_language, set_language, supported_languages, t
 from .models import DirectModelRegistry
@@ -605,6 +605,15 @@ def create_app(
                 "Vary": "Accept-Language",
             },
         )
+
+    @app.exception_handler(ClientGoneError)
+    async def client_gone(request: Request, exc: ClientGoneError) -> Response:
+        """End a request whose client has left; nobody receives this response.
+
+        クライアントが去ったリクエストを終える。この応答を受け取る相手はいない。
+        """
+        logger.debug("the client disconnected before the upstream answered")
+        return Response(status_code=499)
 
     @app.exception_handler(httpx.HTTPError)
     async def upstream_unreachable(request: Request, exc: httpx.HTTPError) -> JSONResponse:
