@@ -22,7 +22,7 @@ from collections.abc import Callable
 import httpx
 
 from .accounts import Account, AccountRegistry
-from .backends import ProxyBackends
+from .backends import OAUTH_BETA_HEADER, ProxyBackends
 from .config import Settings, load_ollama_session
 from .models import DirectModelRegistry, parse_ollama_models
 from .quota import (
@@ -533,5 +533,11 @@ class RecoveryProbe:
             "messages": [{"role": "user", "content": "ping"}],
         }
         headers = {**account.captured_headers, "content-type": "application/json"}
+        if "authorization" in headers:
+            # OAuthのBearerトークンは、このbeta指定が無いと受け付けられない
+            # (Anthropic公式SDKの credentials/_constants.py に必須と書かれている)。
+            # An OAuth bearer token is refused without this beta flag (stated as
+            # required in credentials/_constants.py of Anthropic's own SDK).
+            headers["anthropic-beta"] = OAUTH_BETA_HEADER
         response = await self._backends.probe_anthropic(headers, payload)
         return parse_quota_headers(response.headers)

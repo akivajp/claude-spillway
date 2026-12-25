@@ -312,6 +312,9 @@ async def test_falls_back_to_messages_probe_when_usage_endpoint_is_gone(settings
             calls["usage"] += 1
             return httpx.Response(404, json={"error": "not found"})
         calls["messages"] += 1
+        # この指定が無いと、APIはOAuthのトークンを拒否する
+        # Without this flag the API refuses an OAuth token
+        assert request.headers["anthropic-beta"] == "oauth-2025-04-20"
         return httpx.Response(
             200,
             headers={"anthropic-ratelimit-unified-5h-utilization": "0.5"},
