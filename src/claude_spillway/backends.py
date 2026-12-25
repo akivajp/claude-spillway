@@ -74,6 +74,17 @@ OLLAMA_USAGE_PAGE_PATH = "/settings"
 OLLAMA_SESSION_COOKIE_NAME = "__Secure-session"
 
 
+#: Timeouts for relayed requests. The read timeout matches the ten minutes the
+#: Anthropic SDK allows: a long non-streaming reply sends nothing until it is
+#: complete, and Ollama models can pause for minutes between chunks. The
+#: proxy's own reads (quota, model list) keep the clients' shorter default.
+#: 中継するリクエストのタイムアウト。読み取りはAnthropic SDKの既定と同じ10分にする。
+#: 長い非ストリーミングの応答は完成するまで何も届かず、Ollamaのモデルは断片の間で
+#: 数分止まることがあるため。プロキシ自身の読み取り(quota・モデル一覧)は、
+#: クライアントの短い既定値のまま使う。
+_RELAY_TIMEOUT = httpx.Timeout(120.0, read=600.0)
+
+
 def _filter_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
     """Drop the headers that must not be relayed, keeping the rest as received.
 
@@ -247,6 +258,7 @@ class ProxyBackends:
             url=_upstream_url(self._anthropic_client, request),
             headers=_relayed_request_headers(request),
             content=body,
+            timeout=_RELAY_TIMEOUT,
         )
         response = await self._anthropic_client.send(upstream_request, stream=True)
         snapshot = parse_quota_headers(response.headers)
@@ -392,6 +404,7 @@ class ProxyBackends:
             url=_upstream_url(self._ollama_client, request),
             headers=headers,
             content=payload,
+            timeout=_RELAY_TIMEOUT,
         )
         try:
             response = await self._ollama_client.send(upstream_request, stream=True)

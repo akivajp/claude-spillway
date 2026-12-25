@@ -142,6 +142,23 @@ async def test_url_reaches_upstream_as_sent(settings: Settings, target: str) -> 
     assert seen == ["/anthropic" + target]
 
 
+async def test_long_wait_for_a_reply_is_not_cut_at_two_minutes(settings: Settings) -> None:
+    # 非ストリーミングの長い応答は、最初の1バイトまで2分を超えることがある。
+    # A long non-streaming reply can take over two minutes to its first byte.
+    timeouts: list[float] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/messages":
+            timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json={})
+
+    client, _, _ = _client(settings, upstream, upstream)
+    async with client:
+        await client.post("/v1/messages", json={"model": "claude-sonnet-5"})
+        await client.post("/v1/messages", json={"model": "glm-test"})
+    assert timeouts == [600.0, 600.0]
+
+
 @pytest.mark.parametrize("status", [429, 500, 529])
 async def test_error_without_quota_headers_keeps_the_last_reading(settings: Settings, status: int) -> None:
     replies = [
