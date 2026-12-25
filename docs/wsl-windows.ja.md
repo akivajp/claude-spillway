@@ -25,7 +25,7 @@ Windows                              WSL2 (Ubuntu)
               ┌──────────┴──────────┐
               ▼                     ▼
         Anthropic API         Ollama Cloud
-                              (quota逼迫時)
+                              (残量が少ないとき)
 ```
 
 ポイント: **プロキシは `127.0.0.1` にバインドしたままで、Windows側からも到達できます。** WSL2のlocalhost転送が効くためで、`0.0.0.0` へバインドする必要はありません（LANへの露出を避けられます。本プロキシは認証ヘッダーを中継するため、これは重要です）。
@@ -63,19 +63,19 @@ cd claude-spillway
 
 スクリプトが何を設定するか、更新・削除の手順、トラブルシューティングは [service.ja.md](service.ja.md) にまとめています。ここから先は、WSL2 + Windows 環境に固有の話だけを扱います。
 
-`Restart=always` を入れているのは必須級の理由からです。`ANTHROPIC_BASE_URL` を設定した状態でプロキシが停止すると、**すべてのClaude Codeセッションが接続不能**になります。
+unitファイルには `Restart=always` を入れています。`ANTHROPIC_BASE_URL` を設定した状態でプロキシが止まると、**すべてのClaude Codeセッションが接続できなくなる**ためです。
 
 ### なぜ cron (`@reboot`) を勧めないのか
 
-動作はしますが、3つの落とし穴があります。
+動作はしますが、次の3つの問題があります。
 
 1. **`@reboot` は「Windows起動時」ではありません。** WSLはWindows起動時に自動では立ち上がらず、ターミナルを開くかVSCodeがRemote-WSL接続した時点で起動します。`@reboot` が発火するのはそのタイミングです。
-2. **cronは `.bashrc` / `.profile` を読み込みません。** `${OLLAMA_API_KEY}` が空文字に展開され、起動は成功したように見えて**フェイルオーバーした瞬間に静かに認証失敗**します。最も気づきにくい壊れ方です。
+2. **cronは `.bashrc` / `.profile` を読み込みません。** `${OLLAMA_API_KEY}` が空文字に展開され、起動は成功したように見えますが、**Ollamaに切り替わったときに認証エラー**になります。
 3. **監視も自動再起動もありません。** プロセスが落ちても気づけません。
 
 ### （任意）Windows起動直後から常駐させる
 
-WSLは何かがアクセスするまで起動しません。Windowsにログオンした時点で確実に常駐させたい場合は、Windows側のタスクスケジューラに「ディストロを起こすだけ」の軽いタスクを登録します。あとはsystemdが面倒を見ます。
+WSLは何かがアクセスするまで起動しません。Windowsにログオンした時点で確実に常駐させたい場合は、Windows側のタスクスケジューラにディストロを起動するだけのタスクを登録します。サービスはsystemdが起動します。
 
 ```powershell
 $action  = New-ScheduledTaskAction -Execute "wsl.exe" -Argument "-d Ubuntu-24.04 -e true"
@@ -88,7 +88,7 @@ VSCodeでRemote-WSLを使う運用であれば、接続時にディストロが�
 
 ## 2. Claude Code に接続先を教える
 
-**OS環境変数（`setx`）を設定する必要はありません。** `settings.json` の `env` キーを使います。シェルの環境変数より優先され、1行の編集で切り戻せます。
+**OS環境変数（`setx`）を設定する必要はありません。** `settings.json` の `env` キーを使います。シェルの環境変数より優先され、1行を消すだけで元に戻せます。
 
 注意点は、**Claude Code拡張が動いている側のホームディレクトリ**に置く必要があることです。Windows版とWSL版の両方の拡張を使っている場合は、両方に必要です。
 
@@ -131,7 +131,7 @@ URLは両方とも同じで構いません。プロジェクト単位で切り�
   | 履歴に `tool_reference` ブロック | HTTP 200 / ツール呼び出し成功 |
 
   Ollamaは `defer_loading` / `tool_search_tool_*` / `tool_reference` を黙って無視した上で、ツール呼び出し自体は正しく行います。ただし**`defer_loading` が無視される＝フォールバック中は全ツール定義がモデルに渡る**ということでもあるので、下記「フォールバック先モデルの選定」を参照してください。
-- **Remote Control は無効になります**（Claude Code v2.1.196以降、`api.anthropic.com` 以外を指した場合）。これは仕様上回避できません。
+- **Remote Control は無効になります**（Claude Code v2.1.196以降、`api.anthropic.com` 以外を指した場合）。Claude Codeの仕様なので、回避できません。
 
 ## フォールバック先モデルの選定
 
@@ -185,10 +185,10 @@ claude-spillway monitor
 | 症状 | 原因と対処 |
 |---|---|
 | `address already in use` で起動失敗 | 手動起動したインスタンスが残っています。`ss -tlnp \| grep 8787` で特定して停止してください |
-| Claude Codeが全く接続できない | プロキシが停止しています。`systemctl --user status claude-spillway` を確認。`ANTHROPIC_BASE_URL` を設定している間、プロキシはClaude Codeの生命線です |
+| Claude Codeが全く接続できない | プロキシが停止しています。`systemctl --user status claude-spillway` を確認。`ANTHROPIC_BASE_URL` を設定している間は、プロキシが止まるとClaude Codeも使えません |
 | フェイルオーバー時のみ認証エラー | `OLLAMA_API_KEY` がサービスに渡っていません。`systemctl --user show claude-spillway -p Environment` と `EnvironmentFile` のパスを確認 |
 | Windows側からだけ繋がらない | `%USERPROFILE%\.wslconfig` で `localhostForwarding=false` にしていないか確認。それでも駄目なら `wsl --shutdown` で再起動 |
-| `monitor` が「待機中」のまま | 正常です。このプロキシはAnthropicの認証情報を持たず、実リクエストのレスポンスヘッダーからのみquotaを観測するため、Claude Codeから1回リクエストが通るまで数値は出ません |
+| `monitor` が「待機中」のまま | 正常です。残量の確認にはClaude Codeが送ってきた認証情報を使うので、最初のリクエストが通るまで数値は出ません |
 
 ## 既知の制約
 

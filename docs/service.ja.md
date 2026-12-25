@@ -8,7 +8,7 @@ Windows + WSL2 環境固有の事情（Windows側VSCodeからの接続、ディ�
 
 ## なぜサービス化するか
 
-`ANTHROPIC_BASE_URL` をこのプロキシに向けている間、**プロキシが停止するとすべてのClaude Codeセッションが接続不能になります**。手動起動やスタートアップスクリプトでは、落ちたことに気づけず、復帰もしません。systemdユーザーサービスなら以下が手に入ります。
+`ANTHROPIC_BASE_URL` をこのプロキシに向けている間、**プロキシが停止するとすべてのClaude Codeセッションが接続不能になります**。手動で起動した場合やスタートアップスクリプトでは、停止しても気づきにくく、自動では復帰しません。systemdユーザーサービスにすると、次のことができます。
 
 - `Restart=always` による自動復帰
 - ログイン時の自動起動
@@ -34,7 +34,7 @@ cd claude-spillway
 3. unitファイルを `~/.config/systemd/user/` へ配置（`ExecStart` は実行環境の絶対パスに解決）
 4. `systemctl --user enable --now` で起動し、応答を確認
 
-**冪等です。** 何度実行しても、既存の `config.yaml` と `env` は上書きしません。本体を更新した後に再実行して unit を貼り直す、といった使い方ができます。
+何度実行しても、既存の `config.yaml` と `env` は上書きしません。unitファイルを置き直したいときは、もう一度実行してください。
 
 APIキーを対話で入力したくない場合は、環境変数に入れておけばそちらが使われます。
 
@@ -55,7 +55,7 @@ Claude Code にプロキシの場所を教えます（`~/.claude/settings.json`�
 }
 ```
 
-`API_FORCE_IDLE_TIMEOUT=0` はストリーミングの5分アイドルタイムアウトを解除するもので、フォールバック中のOllamaモデルはチャンク間隔が空きやすいため推奨です。詳細は [README.ja.md](../README.ja.md) を参照してください。
+`API_FORCE_IDLE_TIMEOUT=0` は、ストリーミングが5分間途切れたときのタイムアウトを無効にします。Ollamaのモデルは応答の途中で間が空くことがあるため、設定をおすすめします。ほかの環境変数は [wsl-windows.ja.md](wsl-windows.ja.md#環境変数についての補足) を参照してください。
 
 ## 日常の操作
 
@@ -80,7 +80,7 @@ systemctl --user restart claude-spillway
 
 再起動は、送信中の応答を最大30秒待ってから打ち切ります。
 
-`ExecStart` は実行ファイルの絶対パスを指しているため、通常はunitの貼り直しは不要です。インストール先が変わった場合のみ `./scripts/install-service.sh` を再実行してください。
+`ExecStart` は実行ファイルの絶対パスを指しているため、通常はunitファイルを置き直す必要はありません。インストール先が変わった場合のみ `./scripts/install-service.sh` を再実行してください。
 
 ## アンインストール
 
@@ -96,7 +96,7 @@ rm -rf ~/.config/claude-spillway
 
 ## 設定の変更
 
-設定ファイルは `~/.config/claude-spillway/config.yaml` です。`-c` を省略した場合の探索先そのものなので、編集後は再起動するだけで反映されます。
+設定ファイルは `~/.config/claude-spillway/config.yaml` です。編集した後は、再起動すると反映されます。
 
 ```bash
 $EDITOR ~/.config/claude-spillway/config.yaml
@@ -113,7 +113,7 @@ systemctl --user restart claude-spillway
 ln -s ~/dotfiles/claude-spillway/config.yaml ~/.config/claude-spillway/config.yaml
 ```
 
-インストーラは既存の `config.yaml` を（シンボリックリンクであっても）上書きしないため、**リンクを先に張ってから**実行するのが簡単です。
+インストーラは既存の `config.yaml` を（シンボリックリンクであっても）上書きしないため、先にリンクを作ってから実行してください。
 
 設定ファイルは本体の更新に追従しません。`uv tool upgrade` の後は、雛形と差分を取って新しく増えた項目を確認してください。
 
@@ -130,12 +130,12 @@ diff <(sed -n '/^listen:/,$p' ~/.config/claude-spillway/config.yaml) \
 | `claude-spillway が見つかりません` | 先に `uv tool install claude-spillway` を実行してください |
 | 起動直後に `address already in use` | 手動起動したインスタンスが残っています。`ss -tlnp \| grep 8787` で特定して停止してください |
 | フェイルオーバー時だけ認証エラー | `OLLAMA_API_KEY` がサービスに渡っていません。`systemctl --user show claude-spillway -p Environment` と `~/.config/claude-spillway/env` を確認してください |
-| `monitor` が「待機中」のまま | 正常です。このプロキシはAnthropicの認証情報を持たず、Claude Codeが送ってきたものを借りる設計のため、実リクエストが1回通るまで数値が出ません |
+| `monitor` が「待機中」のまま | 正常です。残量の確認にはClaude Codeが送ってきた認証情報を使うので、最初のリクエストが通るまで数値は出ません |
 | ログアウトすると停止する | 既定ではユーザーサービスはログインセッションに紐づきます。ログイン前から常駐させたい場合は `sudo loginctl enable-linger $USER` を実行してください |
 
 ## unitファイルについて
 
 配置されるunitの実体は [packaging/systemd/claude-spillway.service](../packaging/systemd/claude-spillway.service) です。手で編集したい場合はこれを参考にしてください。ポイントは以下の2点です。
 
-- **`Restart=always` / `RestartSec=5`** — プロキシの停止はClaude Code全体の停止を意味するため、必須級です
+- **`Restart=always` / `RestartSec=5`** — プロキシが止まるとClaude Codeも使えなくなるため、必ず付けてください
 - **`EnvironmentFile`** — APIキーを設定ファイルから分離します。`config.yaml` 側は `api_key: ${OLLAMA_API_KEY}` のままにしておけば、プロセス環境変数から展開されます
