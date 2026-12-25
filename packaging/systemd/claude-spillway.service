@@ -9,7 +9,9 @@ After=network-online.target
 Type=simple
 # OLLAMA_API_KEY をここから読み込む(設定ファイルに直書きしない)
 # Load OLLAMA_API_KEY from here instead of hardcoding it in the config file
-EnvironmentFile=%h/.config/claude-spillway/env
+# 先頭の - は「ファイルが無くても起動する」の意味(APIキーを後から設定する場合)
+# The leading - means "start even without the file" (API key to be set later)
+EnvironmentFile=-%h/.config/claude-spillway/env
 # 設定ファイルは ~/.config/claude-spillway/config.yaml が自動探索される
 # The config file at ~/.config/claude-spillway/config.yaml is discovered automatically
 ExecStart=%h/.local/bin/claude-spillway serve
