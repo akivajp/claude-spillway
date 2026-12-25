@@ -55,8 +55,9 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
   `anthropic-ratelimit-{requests,tokens}-{limit,remaining}` for API-key
   billing). claude-spillway parses these on every call — no extra API calls
   needed to know your usage.
-- When the worst remaining ratio across all known signals drops below
-  `fallback_threshold_pct` (default 10%), subsequent `POST /v1/messages`
+- When the tighter of the 5-hour and weekly windows (for API-key billing, of
+  the request and token limits) has less than `fallback_threshold_pct`
+  (default 10%) left, subsequent `POST /v1/messages`
   calls are routed to Ollama Cloud instead, with the model name rewritten
   per your `model_mapping` config.
 - Requests to Anthropic don't need credentials configured in
@@ -65,6 +66,8 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
   (Ollama's Anthropic-compatible endpoint only accepts `Authorization:
   Bearer`, not `x-api-key` — see
   [ollama/ollama#16922](https://github.com/ollama/ollama/issues/16922)).
+- Because the proxy adds that key itself, it refuses requests a browser sends
+  on behalf of another web page (a foreign `Origin` header) with a 403.
 - A background probe reads your quota from the OAuth usage endpoint — the one
   Claude Code itself reads for `/usage` — which **consumes no quota** and also
   reports when each window resets. Once the remaining ratio climbs back above
