@@ -9,6 +9,7 @@ import json
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx
@@ -74,6 +75,21 @@ OLLAMA_SESSION_COOKIE_NAME = "__Secure-session"
 
 def _filter_headers(headers: httpx.Headers) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS}
+
+
+def _no_cookies() -> CookieJar:
+    """A cookie jar that never stores anything.
+
+    The clients are shared by every account, so a cookie one response sets must
+    not be attached to the requests that follow. Cookies are the client's
+    business; ``set-cookie`` is simply relayed.
+
+    何も保存しないCookieの入れ物を返す。
+    HTTPクライアントは全アカウントで共有しているため、ある応答が設定したCookieを
+    以後のリクエストに付けてはならない。Cookieの管理はClaude Code側の役割であり、
+    ``set-cookie`` はそのまま中継するだけにする。
+    """
+    return CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
 
 
 @dataclass
@@ -148,11 +164,13 @@ class ProxyBackends:
         self._anthropic_client = httpx.AsyncClient(
             base_url=settings.anthropic.base_url,
             timeout=120.0,
+            cookies=_no_cookies(),
             transport=anthropic_transport,
         )
         self._ollama_client = httpx.AsyncClient(
             base_url=settings.ollama.base_url,
             timeout=120.0,
+            cookies=_no_cookies(),
             transport=ollama_transport,
         )
 
