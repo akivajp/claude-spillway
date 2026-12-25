@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from importlib import resources
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
@@ -603,6 +604,39 @@ def create_app(
                 # Tell any intermediary that the body varies by language.
                 "Vary": "Accept-Language",
             },
+        )
+
+    @app.exception_handler(httpx.HTTPError)
+    async def upstream_unreachable(request: Request, exc: httpx.HTTPError) -> JSONResponse:
+        """Say what went wrong when an upstream gives no answer at all.
+
+        Without this the client gets a bare "Internal Server Error", which
+        reads as a bug in the proxy when the network is down. Claude Code
+        retries a 502 or 504 just as it does a 500.
+
+        上流から応答が得られなかったときに、何が起きたかを伝える。
+        これが無いと本文が "Internal Server Error" だけの500になり、ネットワークの
+        障害がプロキシの不具合に見える。Claude Codeは502・504も500と同じく再試行する。
+        """
+        timed_out = isinstance(exc, httpx.TimeoutException)
+        try:
+            host = exc.request.url.host
+        except RuntimeError:
+            # 送る前に失敗した場合、例外にリクエストが付いていない
+            # Failed before anything was sent, so no request is attached
+            host = "the upstream"
+        reason = str(exc) or type(exc).__name__
+        logger.warning("no answer from %s: %s", host, reason)
+        what = "did not answer in time" if timed_out else "cannot be reached"
+        return JSONResponse(
+            {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": f"claude-spillway: {host} {what} ({reason})",
+                },
+            },
+            status_code=504 if timed_out else 502,
         )
 
     @app.api_route(

@@ -245,3 +245,31 @@ async def test_requests_not_from_another_web_page_pass(settings: Settings, origi
             headers={} if origin is None else {"origin": origin},
         )
     assert reply.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "error, status, words",
+    [
+        (httpx.ConnectError("Name or service not known"), 502, "cannot be reached"),
+        (httpx.ReadTimeout(""), 504, "did not answer in time"),
+    ],
+)
+@pytest.mark.parametrize("model", ["claude-test", "glm-test"])
+async def test_an_unreachable_upstream_is_named_in_the_error(
+    settings: Settings, model: str, error: httpx.HTTPError, status: int, words: str
+) -> None:
+    # 本文の無い500では、ネットワークの障害とプロキシの不具合を区別できない。
+    # A bare 500 cannot be told from a bug in the proxy.
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    client, _, _ = _client(settings, fail, fail)
+    async with client:
+        response = await client.post("/v1/messages", json={"model": model, "messages": []})
+    assert response.status_code == status
+    body = response.json()
+    assert body["type"] == "error"
+    assert body["error"]["type"] == "api_error"
+    expected_host = "ollama.com" if model == "glm-test" else "api.anthropic.com"
+    assert expected_host in body["error"]["message"]
+    assert words in body["error"]["message"]
