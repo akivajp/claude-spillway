@@ -78,6 +78,8 @@ uv tool upgrade claude-spillway
 systemctl --user restart claude-spillway
 ```
 
+再起動は、送信中の応答を最大30秒待ってから打ち切ります。
+
 `ExecStart` は実行ファイルの絶対パスを指しているため、通常はunitの貼り直しは不要です。インストール先が変わった場合のみ `./scripts/install-service.sh` を再実行してください。
 
 ## アンインストール

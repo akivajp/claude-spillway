@@ -89,6 +89,9 @@ uv tool upgrade claude-spillway
 systemctl --user restart claude-spillway
 ```
 
+A restart waits up to 30 seconds for replies that are still streaming, then cuts
+them off.
+
 `ExecStart` holds the absolute path of the executable, so the unit normally
 needs no attention. Re-run `./scripts/install-service.sh` only if the install
 location changed.

@@ -12,6 +12,15 @@ import uvicorn
 from .config import Settings
 from .proxy_app import create_app
 
+#: How long a stop waits for replies still being streamed. Without a limit one
+#: long reply holds up a restart, and the port is closed to every session until
+#: it ends. Well under the 90 seconds after which systemd kills the process,
+#: which would lose the last quota readings.
+#: 停止のとき、送信中の応答を待つ上限(秒)。上限が無いと、長い応答1つが終わるまで
+#: 再起動が進まず、その間ポートが閉じて全セッションが接続できない。systemdが
+#: プロセスを強制終了する90秒より十分短くする(強制終了では最後の観測値が失われる)。
+_SHUTDOWN_GRACE_SECONDS = 30
+
 
 def run_server(settings: Settings, config_path: Path | None = None) -> None:
     """Build the ASGI app and serve it on the configured host/port.
@@ -24,4 +33,10 @@ def run_server(settings: Settings, config_path: Path | None = None) -> None:
     変更に追従する。
     """
     app = create_app(settings, config_path=config_path)
-    uvicorn.run(app, host=settings.listen.host, port=settings.listen.port, log_level=settings.log_level.lower())
+    uvicorn.run(
+        app,
+        host=settings.listen.host,
+        port=settings.listen.port,
+        log_level=settings.log_level.lower(),
+        timeout_graceful_shutdown=_SHUTDOWN_GRACE_SECONDS,
+    )
