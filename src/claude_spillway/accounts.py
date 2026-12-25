@@ -646,6 +646,23 @@ class AccountRegistry:
         self.primary.tracker.observe_ollama(snapshot)
         self._reevaluate_others(self.primary)
 
+    def roll_over_ollama(self, now: float | None = None) -> None:
+        """Count Ollama's windows past their reset as replenished.
+
+        Readings stop when the ollama.com session expires. Without this, one
+        taken while Ollama was exhausted would rule it out until a restart.
+
+        リセット時刻を過ぎたOllamaの窓を、回復済みとして数える。
+        ollama.comのセッションが失効すると観測が止まる。これが無いと、枯渇中に
+        取った観測値のせいで、再起動するまでOllamaを使えないままになる。
+        """
+        snapshot = self.ollama_snapshot
+        if snapshot is None:
+            return
+        rolled = snapshot.rolled_over(now)
+        if rolled is not snapshot:
+            self.observe_ollama(rolled)
+
     def mark_ollama_unavailable(
         self, reason: str, retry_after_seconds: float | None = None
     ) -> None:

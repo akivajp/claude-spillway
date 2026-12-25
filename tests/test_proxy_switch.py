@@ -548,11 +548,11 @@ async def test_a_429_that_still_reports_headroom_is_not_exhaustion(settings: Set
 #: The ollama.com settings page, trimmed to the elements that are read.
 _OLLAMA_SETTINGS_PAGE = """
 <div data-usage-track="" aria-label="Session usage 10% used"></div>
-<div class="text-xs local-time" data-time="2026-10-14T15:00:00Z">Resets in 4 hours.</div>
+<div class="text-xs local-time" data-time="2100-01-01T15:00:00Z">Resets in 4 hours.</div>
 <div data-usage-track="" aria-label="Weekly usage 20% used">
   <button type="button" data-usage-segment="" data-model="glm-5.3-flash" data-requests="157"></button>
 </div>
-<div class="text-xs local-time" data-time="2026-10-19T00:00:00Z">Resets in 4 days.</div>
+<div class="text-xs local-time" data-time="2100-01-05T00:00:00Z">Resets in 4 days.</div>
 """
 
 

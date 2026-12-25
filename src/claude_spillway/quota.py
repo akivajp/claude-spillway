@@ -218,6 +218,26 @@ class OllamaSnapshot:
     session_reset: float | None = None
     weekly_reset: float | None = None
 
+    def rolled_over(self, now: float | None = None) -> OllamaSnapshot:
+        """Return this reading with every window past its measured reset counted as full.
+
+        The estimated resets are left out: they are for display only.
+
+        実測のリセット時刻を過ぎた窓を、回復済みとして数えた観測値を返す。
+        推定のリセット時刻は表示専用なので使わない。
+        """
+        now = time.time() if now is None else now
+        changes: dict[str, Any] = {}
+        for used_name, reset_name in (
+            ("session_utilization", "session_reset"),
+            ("weekly_utilization", "weekly_reset"),
+        ):
+            reset = getattr(self, reset_name)
+            if reset is not None and reset <= now and getattr(self, used_name) is not None:
+                changes[used_name] = 0.0
+                changes[reset_name] = None
+        return replace(self, **changes) if changes else self
+
     def remaining_ratio(self) -> float | None:
         """Return the tightest remaining ratio across the known windows.
 

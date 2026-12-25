@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -592,6 +593,56 @@ def test_an_idle_account_leaves_fallback_once_its_window_has_reset() -> None:
     assert tracker.mode is BackendMode.FALLBACK
     assert tracker.roll_over(now + 50) is BackendMode.FALLBACK
     assert tracker.roll_over(now + 101) is BackendMode.ANTHROPIC
+
+
+async def test_an_exhausted_ollama_is_used_again_after_its_reset(settings: Settings) -> None:
+    """観測が止まっていても、Ollamaの窓のリセット後はフェイルオーバーできること。
+
+    ollama.comのセッションが失効すると新しい観測は来ないが、リセット時刻は分かっている。
+    With no new Ollama reading coming in, its known reset time still ends the exhaustion.
+    """
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers=headers, json={"id": "msg"})
+
+    headers = {
+        "anthropic-ratelimit-unified-5h-utilization": "0.97",
+        "anthropic-ratelimit-unified-5h-reset": str(int(time.time()) + 3600),
+    }
+    backends = ProxyBackends(
+        settings,
+        anthropic_transport=httpx.MockTransport(anthropic_handler),
+        # 新しい使用率は取れない / no fresh utilization to be had
+        ollama_transport=httpx.MockTransport(lambda _: httpx.Response(200, json={})),
+    )
+    app = create_app(settings, backends=backends)
+    registry = app.state.accounts
+    now = time.time()
+    exhausted = OllamaSnapshot(
+        session_utilization=1.0,
+        weekly_utilization=0.2,
+        observed_at=now,
+        session_reset=now + 60,
+        weekly_reset=now + 86400,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        registry.observe_ollama(exhausted)
+        for _ in range(2):
+            await client.post("/v1/messages", json=_body(_PERSONAL), headers={"authorization": "Bearer t"})
+        # Ollamaが枯渇している間は、残量の少ないAnthropicに留まる。
+        # While Ollama is exhausted, stay on an Anthropic that is running low.
+        assert registry.current.tracker.mode is BackendMode.ANTHROPIC
+
+        registry.observe_ollama(replace(exhausted, session_reset=now - 1))
+        await client.post("/v1/messages", json=_body(_PERSONAL), headers={"authorization": "Bearer t"})
+        assert registry.current.tracker.mode is BackendMode.FALLBACK
+        ollama = (await client.get("/_spillway/status")).json()["ollama"]
+    assert ollama["session_utilization"] == 0.0
+    assert ollama["weekly_utilization"] == pytest.approx(0.2)
+    await app.state.recovery_probe.stop()
+    await backends.aclose()
 
 
 async def test_the_proxy_shows_restored_accounts_before_any_traffic(settings: Settings) -> None:

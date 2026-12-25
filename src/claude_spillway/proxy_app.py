@@ -467,6 +467,7 @@ def create_app(
         # showing stale numbers for an account nobody has refreshed.
         for account in accounts.accounts:
             account.tracker.roll_over()
+        accounts.roll_over_ollama()
         current = accounts.current
         tracker = current.tracker
         ollama_snapshot = accounts.ollama_snapshot
@@ -696,6 +697,7 @@ def create_app(
             # an account left in fallback with nothing refreshing it does not
             # keep sending to Ollama after its quota came back.
             tracker.roll_over()
+            accounts.roll_over_ollama()
 
         # 直結判定はquotaより先に行う。Ollamaにしか存在しないモデル名は、
         # Anthropicへ中継しても404にしかならず、quotaの残量とは無関係だからである。
