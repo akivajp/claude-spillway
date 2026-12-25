@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import gzip
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 import pytest
@@ -74,3 +75,67 @@ async def test_ollama_page_cookie_does_not_reach_other_ollama_requests(settings:
     await backends.fetch_ollama_usage_page("mine")
     await backends.fetch_ollama_models()
     assert seen == ["__Secure-session=mine", None]
+
+
+async def test_repeated_headers_survive_in_both_directions(settings: Settings) -> None:
+    seen: list[list[str]] = []
+
+    def anthropic(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get_list("anthropic-beta"))
+        return httpx.Response(200, headers=[("set-cookie", "a=1"), ("set-cookie", "b=2")], json={})
+
+    client, _, _ = _client(settings, anthropic)
+    async with client:
+        response = await client.get(
+            "/v1/models", headers=[("anthropic-beta", "one"), ("anthropic-beta", "two")]
+        )
+    assert seen == [["one", "two"]]
+    assert response.headers.get_list("set-cookie") == ["a=1", "b=2"]
+
+
+async def test_non_ascii_header_value_is_relayed(settings: Settings) -> None:
+    seen: list[bytes] = []
+
+    def anthropic(request: httpx.Request) -> httpx.Response:
+        seen.extend(value for name, value in request.headers.raw if name.lower() == b"x-note")
+        return httpx.Response(200, json={})
+
+    client, _, _ = _client(settings, anthropic)
+    async with client:
+        await client.get("/v1/models", headers=[(b"x-note", "メモ".encode())])
+    assert seen == ["メモ".encode()]
+
+
+async def test_compression_is_not_requested_on_the_clients_behalf(settings: Settings) -> None:
+    # 圧縮を求めていないクライアントに、gzipの本文を返してはならない。
+    # A client that did not ask for compression must not be handed a gzip body.
+    async def compressed() -> AsyncIterator[bytes]:
+        yield gzip.compress(b"hi")
+
+    def anthropic(request: httpx.Request) -> httpx.Response:
+        if "gzip" in request.headers.get("accept-encoding", ""):
+            return httpx.Response(200, headers={"content-encoding": "gzip"}, content=compressed())
+        return httpx.Response(200, content=b"hi")
+
+    client, _, _ = _client(settings, anthropic)
+    async with client:
+        del client.headers["accept-encoding"]
+        plain = await client.get("/v1/models")
+        asked = await client.get("/v1/models", headers={"accept-encoding": "gzip"})
+    assert "content-encoding" not in plain.headers and plain.content == b"hi"
+    assert asked.headers["content-encoding"] == "gzip"
+
+
+@pytest.mark.parametrize("target", ["/v1/files/a%2Fb%3Fc", "/v1/files?beta&q=a%20b+c&e=", "/v1/files"])
+async def test_url_reaches_upstream_as_sent(settings: Settings, target: str) -> None:
+    seen: list[str] = []
+
+    def anthropic(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.raw_path.decode())
+        return httpx.Response(200, json={})
+
+    settings.anthropic.base_url = "https://gateway.example/anthropic/"
+    client, _, _ = _client(settings, anthropic)
+    async with client:
+        await client.get(target)
+    assert seen == ["/anthropic" + target]

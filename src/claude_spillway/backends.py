@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import Request
@@ -73,8 +74,57 @@ OLLAMA_USAGE_PAGE_PATH = "/settings"
 OLLAMA_SESSION_COOKIE_NAME = "__Secure-session"
 
 
-def _filter_headers(headers: httpx.Headers) -> dict[str, str]:
-    return {k: v for k, v in headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS}
+def _filter_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    """Drop the headers that must not be relayed, keeping the rest as received.
+
+    Works on the raw pairs, so repeated headers (``set-cookie``,
+    ``anthropic-beta``) and non-ASCII values come through unchanged.
+
+    転送してはならないヘッダーを除き、残りを受け取ったまま返す。
+    生の組のまま扱うので、同名で複数あるヘッダー(``set-cookie`` や
+    ``anthropic-beta``)も、ASCII以外の値も変わらずに通る。
+    """
+    return [
+        (name, value)
+        for name, value in raw_headers
+        if name.decode("latin-1").lower() not in _HOP_BY_HOP_HEADERS
+    ]
+
+
+def _relayed_request_headers(request: Request) -> list[tuple[bytes, bytes]]:
+    """Headers to send upstream for a relayed request.
+
+    httpx would add an ``accept-encoding`` of its own when the client sent
+    none, and the client would then be handed a compressed body it never asked
+    for. Say ``identity`` in that case.
+
+    中継するリクエストで上流へ送るヘッダーを返す。
+    クライアントが ``accept-encoding`` を送っていないとhttpxが独自に付け足し、
+    求めていない圧縮された本文がクライアントへ返ってしまう。その場合は
+    ``identity`` を明示する。
+    """
+    headers = _filter_headers(request.headers.raw)
+    if "accept-encoding" not in request.headers:
+        headers.append((b"accept-encoding", b"identity"))
+    return headers
+
+
+def _upstream_url(client: httpx.AsyncClient, request: Request) -> httpx.URL:
+    """Put the request's path and query, exactly as sent, under the client's base URL.
+
+    The decoded path cannot be used: it turns ``%2F`` and ``%3F`` into real
+    separators, which changes what the URL means.
+
+    リクエストのパスとクエリを、送られてきたままの形でベースURLの下に付ける。
+    デコード済みのパスは使えない。``%2F`` や ``%3F`` が本物の区切り文字になり、
+    URLの意味が変わってしまうため。
+    """
+    raw_path = request.scope.get("raw_path") or quote(request.scope["path"]).encode("ascii")
+    query = request.scope.get("query_string", b"")
+    target = client.base_url.raw_path.rstrip(b"/") + raw_path + (b"?" + query if query else b"")
+    # 生のままの非ASCIIバイトはURLに入れられないので、%表記にする。
+    # Raw non-ASCII bytes cannot go into a URL; percent-encode them.
+    return client.base_url.copy_with(raw_path=quote(target, safe=bytes(range(0x21, 0x7F))).encode("ascii"))
 
 
 def _no_cookies() -> CookieJar:
@@ -194,9 +244,8 @@ class ProxyBackends:
         """
         upstream_request = self._anthropic_client.build_request(
             method=request.method,
-            url=request.url.path,
-            params=request.url.query.encode("utf-8"),
-            headers=_filter_headers(request.headers),
+            url=_upstream_url(self._anthropic_client, request),
+            headers=_relayed_request_headers(request),
             content=body,
         )
         response = await self._anthropic_client.send(upstream_request, stream=True)
@@ -327,18 +376,20 @@ class ProxyBackends:
             data["model"] = rewritten_model
             payload = json.dumps(data).encode("utf-8")
 
-        headers = _filter_headers(request.headers)
         # Ollama Cloud's Anthropic-compatible endpoint rejects x-api-key and
         # only accepts Authorization: Bearer (ollama/ollama#16922).
         # Ollama CloudのAnthropic互換エンドポイントは x-api-key を受け付けず、
         # Authorization: Bearer のみ有効(ollama/ollama#16922)。
-        headers.pop("x-api-key", None)
-        headers["authorization"] = f"Bearer {self._settings.ollama.api_key}"
+        headers = [
+            (name, value)
+            for name, value in _relayed_request_headers(request)
+            if name.lower() not in (b"x-api-key", b"authorization")
+        ]
+        headers.append((b"authorization", f"Bearer {self._settings.ollama.api_key}".encode()))
 
         upstream_request = self._ollama_client.build_request(
             method=request.method,
-            url=request.url.path,
-            params=request.url.query.encode("utf-8"),
+            url=_upstream_url(self._ollama_client, request),
             headers=headers,
             content=payload,
         )
@@ -382,9 +433,8 @@ def to_streaming_response(response: httpx.Response) -> StreamingResponse:
     Claude CodeはSSEでのストリーミング応答を使うため、全文をバッファせず
     そのままチャンク単位で下流に流す。
     """
-    return StreamingResponse(
-        _stream_response_body(response),
-        status_code=response.status_code,
-        headers=_filter_headers(response.headers),
-        media_type=response.headers.get("content-type"),
-    )
+    relayed = StreamingResponse(_stream_response_body(response), status_code=response.status_code)
+    # 辞書を経由すると同名のヘッダーが1つに潰れるため、生の組のまま渡す。
+    # Going through a dict would collapse repeated headers, so set the raw pairs.
+    relayed.raw_headers = [(name.lower(), value) for name, value in _filter_headers(response.headers.raw)]
+    return relayed
