@@ -935,6 +935,29 @@ class QuotaTracker:
         """
         previous = self.last_snapshot
         if (
+            snapshot.remaining_ratio() is None
+            and previous is not None
+            and previous.remaining_ratio() is not None
+        ):
+            # 残量の載っていない応答(429・5xx・529など)は、残量について何も語らない。
+            # 直前の観測値を消すと、表示が空になるうえ、リセット時刻も失われて
+            # roll_over() で回復に気づけなくなる。Fableの枠だけが載っていれば取り込む。
+            # A response without headroom (a 429, 5xx, 529, ...) says nothing about
+            # it. Dropping the last reading would blank the views and lose the
+            # reset times roll_over() needs to notice recovery. Only the Fable
+            # allowance is taken from it, when it has one.
+            if snapshot.utilization_7d_fable is None:
+                snapshot = previous
+            else:
+                snapshot = replace(
+                    previous,
+                    utilization_7d_fable=snapshot.utilization_7d_fable,
+                    reset_7d_fable=snapshot.reset_7d_fable,
+                    observed_at_7d_fable=snapshot.observed_at_7d_fable,
+                )
+            self.last_snapshot = snapshot
+            return self._reevaluate()
+        if (
             snapshot.utilization_7d_fable is None
             and previous is not None
             and previous.utilization_7d_fable is not None

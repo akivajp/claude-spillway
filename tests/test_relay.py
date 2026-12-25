@@ -142,6 +142,27 @@ async def test_url_reaches_upstream_as_sent(settings: Settings, target: str) -> 
     assert seen == ["/anthropic" + target]
 
 
+@pytest.mark.parametrize("status", [429, 500, 529])
+async def test_error_without_quota_headers_keeps_the_last_reading(settings: Settings, status: int) -> None:
+    replies = [
+        httpx.Response(
+            200,
+            headers={
+                "anthropic-ratelimit-unified-5h-utilization": "0.4",
+                "anthropic-ratelimit-unified-5h-reset": "4102444800",
+            },
+            json={},
+        ),
+        httpx.Response(status, json={"type": "error"}),
+    ]
+    client, _, app = _client(settings, lambda _: replies.pop(0))
+    async with client:
+        for _ in range(2):
+            await client.post("/v1/messages", json={"model": "claude-sonnet-5"}, headers={"x-api-key": "k"})
+    snapshot = app.state.tracker.last_snapshot
+    assert (snapshot.utilization_5h, snapshot.reset_5h) == (0.4, 4102444800.0)
+
+
 async def test_concurrent_requests_with_a_new_key_of_a_known_organization(settings: Settings) -> None:
     # アカウントUUIDを送らないクライアント(APIキー)が鍵を替え、続けて2件送る場合。
     # A client that sends no account UUID (an API key) changes key, then sends two at once.
