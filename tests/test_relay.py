@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 from collections.abc import AsyncIterator, Callable
 
@@ -139,3 +140,34 @@ async def test_url_reaches_upstream_as_sent(settings: Settings, target: str) -> 
     async with client:
         await client.get(target)
     assert seen == ["/anthropic" + target]
+
+
+async def test_concurrent_requests_with_a_new_key_of_a_known_organization(settings: Settings) -> None:
+    # アカウントUUIDを送らないクライアント(APIキー)が鍵を替え、続けて2件送る場合。
+    # A client that sends no account UUID (an API key) changes key, then sends two at once.
+    both_arrived = asyncio.Event()
+    waiting = 0
+
+    async def anthropic(request: httpx.Request) -> httpx.Response:
+        nonlocal waiting
+        if request.headers["x-api-key"] == "new":
+            waiting += 1
+            if waiting == 2:
+                both_arrived.set()
+            await both_arrived.wait()
+        organization = "org-2" if request.headers["x-api-key"] == "other" else "org-1"
+        return httpx.Response(200, headers={"anthropic-organization-id": organization}, json={})
+
+    client, _, app = _client(settings, anthropic)
+
+    async def send(key: str) -> int:
+        reply = await client.post(
+            "/v1/messages", json={"model": "claude-sonnet-5"}, headers={"x-api-key": key}
+        )
+        return reply.status_code
+
+    async with client:
+        assert await send("old") == 200
+        assert await send("other") == 200
+        assert await asyncio.gather(send("new"), send("new")) == [200, 200]
+    assert len(app.state.accounts.accounts) == 2

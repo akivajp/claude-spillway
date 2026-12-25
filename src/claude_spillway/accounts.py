@@ -555,7 +555,10 @@ class AccountRegistry:
             # The account started for this credential turns out to be one that
             # was already known - a refreshed token from a client that sends no
             # UUID. Drop the provisional one so it is not counted twice.
-            self._accounts.remove(account)
+            # 同じ認証情報の並行リクエストが先に捨てていることがあるため、remove は使わない。
+            # A concurrent request with the same credential may have dropped it
+            # already, so this must not be a remove() that insists on finding it.
+            self._accounts = [candidate for candidate in self._accounts if candidate is not account]
             self._by_credential = {
                 key: value for key, value in self._by_credential.items() if value is not account
             }
