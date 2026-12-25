@@ -5,51 +5,52 @@
 
 [English README is here](README.md)
 
-[Claude Code](https://claude.com/claude-code) 用の、quota連動フェイルオーバープロキシです。
+[Claude Code](https://claude.com/claude-code) の利用枠(quota)が残り少なくなったら、自動で[Ollama Cloud](https://ollama.com)に切り替えるプロキシです。
 
-`claude-spillway` はClaude CodeとAnthropic APIの間に立つプロキシです。通常はAnthropicへそのまま転送しますが、すべてのレスポンスに付与されるレート制限ヘッダーを監視し、あなたのquota(Claude Pro/Max/Teamサブスクリプションなら5時間窓・週次窓の利用率、APIキー課金なら従来のリクエスト数/トークン数の残量)が逼迫すると、自動的に`POST /v1/messages`のトラフィックを[Ollama Cloud](https://ollama.com)へ「溢れさせ(spill over)」ます。quotaが回復すれば自動的にAnthropicへ戻ります。
+`claude-spillway` は、Claude CodeとAnthropic APIの間で動きます。普段はリクエストをそのままAnthropicへ送り、レスポンスに付いてくるレート制限ヘッダーから残量を読み取ります。残量が少なくなると、`POST /v1/messages` の送り先をOllama Cloudに切り替え、回復したらAnthropicに戻します。見る残量は、Claude Pro/Max/Teamのサブスクリプションなら5時間窓と週次窓の利用率、APIキー課金ならリクエスト数とトークン数です。
 
-これは非常に具体的な悩みを解決するために作りました: Claudeサブスクリプションと Ollama Cloud の両方に課金しているなら、セッション途中でAnthropicのレート制限に完全にブロックされてしまうより、(多くの場合より安価で余裕のある) Ollamaのquotaを自動的に消費してほしい、というものです。
+ClaudeのサブスクリプションとOllama Cloudの両方を契約している人向けです。作業の途中でAnthropicのレート制限に達しても、Ollamaの枠で作業を続けられるようにするために作りました。
 
 ![claude-spillwayのダッシュボード。Claudeアカウントごとの5時間窓・週次窓・Fable週次枠の残量と、Ollama Cloudの残量を並べて表示](docs/images/dashboard-ja.png)
 
-各バックエンドの状況をブラウザで一覧できます。各ウィンドウの残量、リセットまでのカウントダウン、プロキシが切り替える閾値の目盛りが並びます。複数のClaudeアカウントで使っている場合は、アカウントごとにカードが並び、フェイルオーバーの状態もアカウントごとに分かります。ページはプロキシ自身が `http://127.0.0.1:8787/_spillway/` で配信するため別のプロセスは不要で、`monitor` の画面にもURLが表示されます。日本語・英語はページ上で切り替えられます。
+AnthropicとOllama Cloudの状況を、ブラウザで一覧できます。窓ごとの残量、リセットまでの時間、送り先を切り替える閾値の目盛りを表示します。複数のClaudeアカウントで使っている場合は、アカウントごとにカードが並び、どのアカウントがOllamaに切り替わっているかも分かります。ページはプロキシが `http://127.0.0.1:8787/_spillway/` で配信するので、別のプロセスは不要です。表示言語(日本語・英語)はページ上で切り替えられます。
 
-同じ内容をターミナルで見るのが `claude-spillway monitor` です。
+ターミナルでは、`claude-spillway monitor` で同じ内容を見られます。
 
 ![claude-spillway monitorのTUI。アカウントごとの残量の表と、Ollama Cloudの表を表示](docs/images/monitor-ja.png)
 
-上の2枚は、作りもののデータによるデモ(`claude-spillway demo`)の画面です。手元で見た目を確かめたい場合も、このコマンドで実際のアカウント無しに表示できます。
+上の2枚は、架空のデータを使ったデモ(`claude-spillway demo`)の画面です。このコマンドを使えば、アカウントが無くても画面を試せます。
 
 ## 仕組み
 
 ```
 Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
                                           |
-                                          '--(quota逼迫)--> Ollama Cloud
+                                          '--(残量が少ない)-> Ollama Cloud
                                                              (Anthropic互換の
                                                               /v1/messages)
 ```
 
-- Anthropicからのすべてのレスポンスには、レート制限ヘッダー(サブスクリプションプランなら`anthropic-ratelimit-unified-5h-utilization`/`anthropic-ratelimit-unified-7d-utilization`、APIキー課金なら`anthropic-ratelimit-{requests,tokens}-{limit,remaining}`)が付与されています。claude-spillwayはこれを毎リクエストで読み取るだけなので、利用状況を知るための追加のAPI呼び出しは不要です。
-- 5時間枠と週次枠(APIキー課金ならリクエスト数とトークン数の枠)のうち、より逼迫している方の残量比率が`fallback_threshold_pct`(デフォルト10%)を下回ると、以降の`POST /v1/messages`は`model_mapping`設定に従ってモデル名を書き換えた上でOllama Cloudへルーティングされます。
-- claude-spillway自体はAnthropicの認証情報を保持する必要がありません。Claude Codeが送ってくる`Authorization`/`x-api-key`ヘッダーをそのまま横流しするだけです。Ollama Cloud側だけ、設定ファイルにAPIキーが必要です(Ollama側のAnthropic互換エンドポイントは`x-api-key`を受け付けず`Authorization: Bearer`のみ有効なため。[ollama/ollama#16922](https://github.com/ollama/ollama/issues/16922)参照)。
+- Anthropicのレスポンスには、レート制限ヘッダー(サブスクリプションなら`anthropic-ratelimit-unified-5h-utilization`/`anthropic-ratelimit-unified-7d-utilization`、APIキー課金なら`anthropic-ratelimit-{requests,tokens}-{limit,remaining}`)が付いています。claude-spillwayはこれを読み取るので、残量を知るために追加のAPI呼び出しをする必要がありません。
+- 5時間窓と週次窓(APIキー課金ならリクエスト数とトークン数)のうち、少ないほうの残量が`fallback_threshold_pct`(デフォルト10%)を下回ると、それ以降の`POST /v1/messages`をOllama Cloudへ送ります。モデル名は`model_mapping`の設定に従って書き換えます。
+- Anthropicの認証情報を設定する必要はありません。Claude Codeが送ってくる`Authorization`/`x-api-key`ヘッダーを、そのままAnthropicへ渡します。Ollama Cloudについては、設定ファイルにAPIキーが必要です(Ollamaの互換エンドポイントは`x-api-key`を受け付けないため、プロキシが`Authorization: Bearer`で付けます。[ollama/ollama#16922](https://github.com/ollama/ollama/issues/16922))。
 - このAPIキーはプロキシが付けるため、ブラウザが別のWebページのために送ったリクエスト(`Origin`ヘッダーが異なるもの)は403で断ります。
-- バックグラウンドのプローブが、OAuthの使用量エンドポイント(Claude Code自身が`/usage`で参照しているもの)からquotaを読み取ります。**quotaを一切消費せず**、各ウィンドウのリセット時刻も取得できます。残量比率が`recovery_threshold_pct`(デフォルト20%。fallback閾値より意図的に高く設定し、フラッピングを防止)を上回ったら、Anthropicへ切り戻します。このエンドポイントはOAuth専用かつ公開APIではないため、利用できない場合は中継したレスポンスのヘッダーへ、さらにトラフィックが流れないフォールバック中に限り、わずかにquotaを消費する軽量な`/v1/messages`リクエストへとフォールバックします。
+- 残量は、定期的にOAuthの使用量エンドポイント(Claude Codeの`/usage`が使っているもの)からも読み取ります。**quotaは消費しません**。各窓のリセット時刻も分かります。残量が`recovery_threshold_pct`(デフォルト20%)を上回ると、送り先をAnthropicに戻します。切り替えと復帰を短い間隔で繰り返さないように、復帰の閾値は切り替えの閾値より高くしてあります。
+- 使用量エンドポイントは公開APIではなく、OAuthでしか使えません。使えないときは、中継したレスポンスのヘッダーから残量を読みます。Ollamaに切り替わっていてAnthropicのレスポンスが無い間だけは、小さな`/v1/messages`リクエストを送って確認します(quotaをわずかに消費します)。
 
 ### 複数のClaudeアカウントで使う場合
 
-1つのclaude-spillwayに、複数のClaudeアカウントのClaude Codeを向けられます(例: あるウィンドウは個人のサブスクリプション、別のウィンドウはTeamの席)。quotaはアカウントごとのものなので、残量の追跡とフェイルオーバーの判定もアカウントごとに行います。片方のquotaが尽きても、もう片方はAnthropicへ流れ続けます。Ollama Cloudの状態は全アカウントで共通です。
+1つのclaude-spillwayを、複数のClaudeアカウントで共用できます(例: あるウィンドウは個人のサブスクリプション、別のウィンドウはTeamのアカウント)。残量の確認と切り替えの判定は、アカウントごとに行います。片方のquotaが尽きても、もう片方は引き続きAnthropicを使います。Ollama Cloudの状態は全アカウントで共通です。
 
-- アカウントは、Claude Codeがリクエスト本文に載せるアカウント識別子(`metadata.user_id` 内の `account_uuid`)と、レスポンスの `anthropic-organization-id`(組織)で見分けます。数時間ごとに更新されるOAuthトークンが変わっても、同じアカウントとして追い続けます。どちらも無い場合は、認証情報ごとに別のアカウントとして扱います。
-- ダッシュボードとTUIは、アカウントが2つ以上あるときだけ、Anthropicのカード(表)をアカウントごとに並べます。`/_spillway/status` の `accounts` に全アカウントの内訳が入り、最上位の `mode` / `anthropic` は直近に使われたアカウントの値です。
-- Fableだけの週次枠(Claude Codeが「Fable limit」と表示するもの)も、アカウントごとに表示します。Anthropicはこの枠を、Fableへのリクエストの応答にだけ `anthropic-ratelimit-unified-7d_oi-*` ヘッダーで返すため、値はFableを使ったときにしか更新されません(観測時刻を併せて表示します)。この枠が尽きても他のモデルは使えるので、フェイルオーバーの判定には使いません。
-- 各アカウントの直近の観測値(使用率・リセット時刻)は `~/.local/share/claude-spillway/accounts-state.json` に保存し、起動時に復元します。再起動の直後から、通信を待たずに全アカウントの残量が表示されます。リセット時刻を過ぎた窓は、回復済み(残量100%)として扱います。保存するのは識別子と観測値だけです。`quota.persist_readings: false` で無効にできます。
-- 認証情報は、これまでどおりメモリ上に控えるだけで保存しません。しばらく使われていないアカウントは、控えたトークンが失効した時点で残量の更新が止まり、次のリクエストで再開します。
+- アカウントは、Claude Codeがリクエスト本文に載せるアカウント識別子(`metadata.user_id` 内の `account_uuid`)と、レスポンスの `anthropic-organization-id`(組織)で見分けます。数時間ごとに更新されるOAuthトークンが変わっても、同じアカウントとして扱います。どちらも無い場合は、認証情報ごとに別のアカウントとして扱います。
+- ダッシュボードとTUIは、アカウントが2つ以上あるときだけ、Anthropicのカード(表)をアカウントごとに並べます。`/_spillway/status` の `accounts` に全アカウントの内訳が入り、最上位の `mode` / `anthropic` は、最後に使ったアカウントの値です。
+- Fableだけの週次枠(Claude Codeが「Fable limit」と表示するもの)も、アカウントごとに表示します。Anthropicはこの枠を、Fableへのリクエストの応答にだけ `anthropic-ratelimit-unified-7d_oi-*` ヘッダーで返すため、値はFableを使ったときにしか更新されません(値を取得した時刻も表示します)。この枠が尽きても他のモデルは使えるので、フェイルオーバーの判定には使いません。
+- 各アカウントで最後に読み取った値(使用率・リセット時刻)は `~/.local/share/claude-spillway/accounts-state.json` に保存し、起動時に復元します。そのため、再起動の直後から全アカウントの残量が表示されます。リセット時刻を過ぎた窓は、回復済み(残量100%)として扱います。保存するのは、アカウントの識別子とこれらの値だけです。`quota.persist_readings: false` で無効にできます。
+- 認証情報はメモリ上に置くだけで、ファイルには保存しません。しばらく使っていないアカウントは、トークンが失効すると残量の更新が止まり、次に使ったときに再開します。
 
 #### 新しいセッションを始めるアカウントを選ぶ
 
-プロキシはリクエストの認証情報を差し替えません。選べるのは「新しいセッションをどのアカウントで始めるか」で、これは起動ラッパー `claude-spillway-launch` が行います。ラッパーは `CLAUDE_CONFIG_DIR` を設定してClaude Codeを起動するだけで、認証情報には触れません。セッションの途中でアカウントが変わることはありません。
+新しいセッションをどのアカウントで始めるかは、起動用のコマンド `claude-spillway-launch`(以下、ラッパー)が選びます。ラッパーは `CLAUDE_CONFIG_DIR` を設定してClaude Codeを起動するだけで、認証情報には触れません。プロキシも認証情報を差し替えないので、セッションの途中でアカウントが変わることはありません。
 
 1. アカウントを追加します。
 
@@ -76,7 +77,7 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
            - ~/work/acme/*
    ```
 
-3. Claude Codeをラッパー経由で起動します。
+3. ラッパーを通してClaude Codeを起動します。
    - ターミナル: `alias claude='claude-spillway-launch claude'`
    - VS Code拡張機能: ユーザー設定の `claudeCode.claudeProcessWrapper` に `claude-spillway-launch` のフルパスを指定(ワークスペース設定には書けない項目です)
 
@@ -87,13 +88,13 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 | 1 | 環境変数 `CLAUDE_SPILLWAY_ACCOUNT=<名前>` | そのセッションだけ指定する |
 | 2 | `claude-spillway account pin <名前> [--path DIR] [--once]` | ディレクトリ(配下を含む)を固定する。`--once` は次の1セッションだけ |
 | 3 | 設定の `projects` | プロジェクトをアカウントに紐づける |
-| 4 | 余裕が最も大きいアカウント | 上のどれにも該当しない場合 |
+| 4 | 残量に最も余裕のあるアカウント | 上のどれにも該当しない場合 |
 
 - `CLAUDE_CONFIG_DIR` が既に設定されていれば、ラッパーは上書きしません。
 - 選んだプロファイルがサインイン済みの場合、ラッパーは環境変数 `CLAUDE_CODE_OAUTH_TOKEN`・`ANTHROPIC_AUTH_TOKEN`・`ANTHROPIC_API_KEY` を外して起動します。これらはプロファイルのサインインより優先されるため、残したままだと、どのプロファイルを選んでも同じアカウントで動いてしまいます。
-- 4の「余裕」は、アカウントごとに5時間窓・週次窓・Fableだけの週次枠の残量を比べ、最も少ないものを取った値です(アカウントは最初に尽きる窓までしか使えないため)。観測できていない窓は計算から外します。Fableを使わない場合は `consider_fable: false` でFableの枠を外せます。
-- 4では、最良のアカウントとの差が `prefer_margin_pct`(既定10ポイント)以内なら、先に書いたプロファイルを選びます。プロキシがまだ見ていないアカウントは満タンとして扱います。
-- 残量で選んだアカウントは、そのディレクトリでは `sticky_minutes`(既定300分)のあいだ使い続けます。エディタの拡張機能は1ウィンドウで複数のプロセスを起動するため、それらを同じアカウントに揃えるためです。そのアカウントの残量が少なくなれば、期限前でも選び直します。
+- 4の「余裕」は、アカウントごとに5時間窓・週次窓・Fableだけの週次枠の残量を比べ、最も少ないものを取った値です(どれか1つの窓が尽きると使えなくなるため)。値がまだ分からない窓は計算から外します。Fableを使わない場合は `consider_fable: false` でFableの枠を外せます。
+- 4では、最も余裕のあるアカウントとの差が `prefer_margin_pct`(既定10ポイント)以内なら、設定ファイルで先に書いたプロファイルを選びます。まだ一度も使っていないアカウントは、残量100%として扱います。
+- 残量で選んだアカウントは、そのディレクトリでは `sticky_minutes`(既定300分)のあいだ使い続けます。エディタの拡張機能は1つのウィンドウで複数のプロセスを起動するので、それらを同じアカウントにそろえるためです。そのアカウントの残量が少なくなれば、期限前でも選び直します。
 - `claude-spillway account list` で、各アカウントの残量と、現在のディレクトリで選ばれるアカウントを確認できます。判断の履歴は `~/.local/share/claude-spillway/launch.log` に残ります。
 
 #### しばらく使わないアカウントを凍結する
@@ -104,40 +105,40 @@ claude-spillway account unfreeze team   # 元に戻す
 ```
 
 - 凍結すると、設定のそのプロファイルに `frozen: true` が1行足されます(解除で消えます)。プロファイル・サインイン・固定はそのまま残ります。
-- 凍結中のアカウントは、起動ラッパーが選びません。そのアカウントへの固定や `projects` は無視して、次の規則で選びます。`CLAUDE_SPILLWAY_ACCOUNT` で名指しした場合はエラーになります。
-- プロキシは凍結中のアカウントのquotaを確認せず、ステータスやダッシュボードにも載せません。稼働中のプロキシは設定ファイルの変更を検知して反映するので、再起動は要りません。
+- 凍結中のアカウントは、起動ラッパーが選びません。そのアカウントへの固定や `projects` は無視して、次の規則で選びます。`CLAUDE_SPILLWAY_ACCOUNT` で指定した場合はエラーになります。
+- プロキシは凍結中のアカウントのquotaを確認せず、ステータスやダッシュボードにも載せません。稼働中のプロキシは設定ファイルの変更を検知して反映するので、再起動は不要です。
 - 既に開いているセッションはそのまま動きます。凍結しても、そのアカウントの通信は止めません。
 - 最後の1つのアカウントは凍結できません。
 
-### なぜ`/v1/messages`だけをフェイルオーバー対象にしているか
+### Ollamaに切り替えるのは`/v1/messages`だけ
 
-フェイルオーバーの対象は実際の推論呼び出し(`POST /v1/messages`)のみです。`/v1/messages/count_tokens`やモデル一覧取得等の補助エンドポイントは、常にAnthropicへ転送され、Ollamaには一切送られません。これは意図的な設計です。Ollama Cloudの Anthropic互換シムは、未対応のエンドポイントへのリクエストを受けるとハングし、サーバーが再起動してしまうという既知の問題があり([ollama/ollama#13949](https://github.com/ollama/ollama/issues/13949))、トークン数が取れない程度では済まない影響が出るためです。
+切り替えの対象は、推論のリクエスト(`POST /v1/messages`)だけです。`/v1/messages/count_tokens`やモデル一覧などは常にAnthropicへ送り、Ollamaには送りません。Ollamaの互換エンドポイントには、対応していないエンドポイントへのリクエストを受けると応答しなくなり、サーバーが再起動する問題があるためです([ollama/ollama#13949](https://github.com/ollama/ollama/issues/13949))。
 
-### Ollama Cloud側のquota可視性について
+### Ollama Cloudの残量を表示する
 
-Ollama Cloudには、ドキュメント化された公式のquota APIが**依然として存在せず**([ollama/ollama#15663](https://github.com/ollama/ollama/issues/15663), [#16448](https://github.com/ollama/ollama/issues/16448))、推論レスポンスにもレート制限ヘッダーが一切付きません。非公開の `GET /api/usage` は2026-10まではAPIキーでセッション窓・週次窓の使用率を返していましたが、現在はリクエスト数しか返しません。quota(%)と**正確なリセット時刻**は、ログインが必要なアカウントの設定ページ(<https://ollama.com/settings> のUsageタブ)にしか表示されません。
+Ollama Cloudには、残量を調べる公式のAPIがありません([ollama/ollama#15663](https://github.com/ollama/ollama/issues/15663), [#16448](https://github.com/ollama/ollama/issues/16448))。推論のレスポンスにもレート制限ヘッダーは付きません。非公開の `GET /api/usage` は、2026年10月まではセッション窓と週次窓の使用率を返していましたが、今はリクエスト数しか返しません。残量(%)と正確なリセット時刻が分かるのは、ログインが必要な設定ページ(<https://ollama.com/settings> のUsageタブ)だけです。
 
-これを読むには、`ollama-login` で一度ログインします。インストール済みのChromeをPlaywright(任意依存)経由で操作するため、`login` extra 付きでインストールしてください:
+このページを読むために、`ollama-login` で一度ログインします。インストール済みのChromeをPlaywrightで操作するので、`login` のオプションを付けてインストールしてください:
 
 ```bash
 uv tool install 'claude-spillway[login]'   # または: pip install 'claude-spillway[login]'
 claude-spillway ollama-login
 ```
 
-ブラウザが開くので、そこでログインします(ログイン操作そのものは自動化しません)。ログインが済むと、セッションCookieが**有効期限付きで** `~/.config/claude-spillway/ollama-session.json`(権限0600)に保存されます。ブラウザのプロファイルも保存されるため、プロファイルがログイン済みの間は、次回以降の実行はheadlessのままCookieを書き出します。プロキシはこのファイルを読み直すので、再起動は不要です。
+ブラウザが開くので、そこでログインします(ログイン操作そのものは自動化しません)。ログインが済むと、セッションCookieが**有効期限付きで** `~/.config/claude-spillway/ollama-session.json`(権限0600)に保存されます。ブラウザのプロファイルも保存するので、ログインが有効な間は、次に `ollama-login` を実行してもブラウザの画面を出さずにCookieを更新します。プロキシはこのファイルを自動で読み直すので、再起動は不要です。
 
 - セッションの有効期限(ログインから約90日)はダッシュボードとTUIに表示されます。残り14日未満で黄色、失効すると赤になるので、その時点で `ollama-login` を再実行してください。
 - ログインには画面が必要です。SSH経由の場合は `DISPLAY`(と `XAUTHORITY`)をデスクトップのセッションに向けるか、画面のあるマシンで実行してファイルをコピーしてください。
 - `--headed` で常にブラウザを表示します。Chromeが無い環境では `--channel chromium` でPlaywright同梱のブラウザを使えます(`playwright install chromium` が必要)。
 - ファイルの代わりに、`ollama.session_cookie` にCookieの値を直接書くこともできます。ファイルより優先されますが、有効期限は不明になります。
 
-設定ページはプローブごとではなく `ollama.usage_page_interval_seconds`(デフォルト120秒)ごとに読みます。設定ページはAPIではないため、ページ構成が変わった場合はエラーではなく「データなし」に縮退します。
+設定ページは `ollama.usage_page_interval_seconds`(デフォルト120秒)ごとに読みます。APIではないので、ページの構成が変わって読めなくなったときは、エラーにせず「データなし」と表示します。
 
-Cookie未設定の場合、Ollama側のquotaは不明のままとなり、ルーティングはOllamaに余裕がある前提で動きます(`ollama_min_remaining_pct` のガードは働きません)。
+Cookieを設定していない場合、Ollamaの残量は不明になり、余裕があるものとして送り先を決めます(`ollama_min_remaining_pct` による制限は働きません)。
 
 ### Ollamaへ送らないモデル
 
-Ollama側に代わりになるものが無いモデルは、`routing.anthropic_only_models` に名前のパターンを書くと、フェイルオーバーの対象から外せます。該当するリクエストは、アカウントがフォールバック中でもAnthropicへ送り続けます。quotaが尽きていれば、Anthropicのレート制限エラーがそのまま返ります。
+Ollamaに代わりになるモデルが無いものは、`routing.anthropic_only_models` に名前のパターンを書くと、切り替えの対象から外せます。該当するリクエストは、ほかのリクエストがOllamaに切り替わっている間もAnthropicへ送ります。quotaが尽きていれば、Anthropicのレート制限エラーがそのまま返ります。
 
 ```yaml
 routing:
@@ -147,7 +148,7 @@ routing:
 
 ### Ollama Cloudが使えない場合
 
-次のいずれかに該当する間、Ollama Cloudは「フェイルオーバー先として使えない」ものとして扱います。フェイルオーバーは行わず(Anthropicのquotaを最後まで使います)、ダッシュボードとTUIはOllamaのカードと閾値・ポリシーの表示を隠し、代わりに「フォールバック停止中」とその理由を表示します。
+次のどれかに該当する間は、Ollama Cloudに切り替えず、Anthropicのquotaを最後まで使います。ダッシュボードとTUIでは、Ollamaのカードと閾値・ポリシーの代わりに、「フォールバック停止中」とその理由を表示します。
 
 | 理由 | 判定 | 解除 |
 |---|---|---|
@@ -155,44 +156,42 @@ routing:
 | `no_allocation` | 設定ページに使用率メーターが無く、従量課金の残高も$0(サブスクリプション停止後の状態) | メーターが再び読めた時点で自動 |
 | `payment_required` | フェイルオーバーしたリクエストにOllamaがHTTP 402を返した | 1時間後に再試行 |
 
-402を受けたリクエストはクライアントへ返さず、そのままAnthropicへ送り直します。状態は `/_spillway/status` の `ollama.available` / `ollama.unavailable_reason` でも確認できます。モデル名を名指しした直結ルーティング(`direct_models`)はこの判定の対象外です。
+Ollamaが402を返したリクエストは、Claude Codeにエラーを返さず、Anthropicへ送り直します。状態は `/_spillway/status` の `ollama.available` / `ollama.unavailable_reason` でも確認できます。モデル名を指定してOllamaを使う場合(`direct_models`)は、この判定の対象外です。
 
-### Ollamaのリセット時刻について(予測表示)
+### Ollamaのリセット時刻の予測
 
-設定ページからは正確なリセット時刻が得られます。リセット時刻を含まない読み取り(旧来の `/api/usage` の形式)の場合に限り、利用率の動きからの**予測表示**を行います。利用率は窓がリセットされない限り下がらないため、上昇を検出した時刻を「新しい窓の始点」とみなし、「始点＋窓の最大長(セッション窓は5時間、週次窓は7日)」を**リセットが確実に済んでいる上限時刻**として表示します。真の値はこれより早い可能性があるため、`~`を付けて実測値と区別します。
+設定ページからは、正確なリセット時刻が分かります。リセット時刻の無い形式(以前の `/api/usage`)で読み取ったときだけ、利用率の動きから予測して表示します。利用率が上がったのを検出した時刻を窓の始まりとみなし、そこに窓の長さ(セッション窓は5時間、週次窓は7日)を足した時刻です。実際のリセットはこれより早いことがあるので、`~` を付けて区別します。
 
-この予測は表示専用であり、ルーティング判断には使われません。`burn_rate_balance`ポリシーは、実測のリセット時刻があればそれを使い、無ければ「始まったばかり」として扱うため、予測値に依存しません。
+予測は表示だけに使い、送り先の判断には使いません。
 
-ステータスエンドポイントとTUIでは、これに加えてこのプロキシを経由したトラフィックのみの自己計測値(中継リクエスト数、失敗数、直近のステータスコード)も報告します。
+ステータスのエンドポイントとTUIには、このプロキシを通った分のリクエスト数、失敗数、最後のステータスコードも表示します。
 
-### バックエンドの選択
+### 送り先の選び方
 
-両者のquotaが見えるようになったため、どちらも逼迫していない状況での選択を `routing.policy` で指定できます。
+どちらの残量にも余裕があるときに、どちらへ送るかを `routing.policy` で選べます。
 
-- `anthropic_first`(デフォルト) — Anthropicが逼迫するまで使い続け、逼迫したらフェイルオーバーする。従来の挙動
-- `weekly_balance` — 短い窓が両方とも余裕のある間(`balance_session_floor_pct`)は、**週次窓**の残量が多い方を優先する。相手側が `balance_margin_pct` 以上優っている場合のみ切り替えるため、拮抗した2者間で振動しない
-- `burn_rate_balance` — 窓ごとに「残量 ÷ (リセットまでの時間 ÷ 窓の全長)」を求め、バックエンドごとに最も逼迫した窓を採用し、その値が良い方を優先する。リセット時刻が不明な場合(セッションCookie未設定時のOllama)は「窓が始まったばかり」と仮定して最も甘く見積もるため、不明であることを根拠に焦りは生まない。`anthropic_priority_weight`(デフォルト1.1)により比較はClaudeサブスクリプション側に傾く。拮抗していればAnthropicが勝ち、約9%劣るまでトラフィックはOllamaへ移らない。ある側がリセットまでに使い切りそうなペースでquotaを消費している場合の安全弁として使う
+- `anthropic_first`(デフォルト) — 残量が閾値を下回るまでAnthropicを使う
+- `weekly_balance` — 短い窓の残量がどちらも `balance_session_floor_pct` 以上ある間は、**週次窓**の残量が多いほうを使う。頻繁に切り替わらないように、差が `balance_margin_pct` 以上のときだけ切り替える
+- `burn_rate_balance` — リセットまでに使い切ってしまいそうなほうを避ける。窓ごとに「残量 ÷ (リセットまでの時間 ÷ 窓の長さ)」を計算し、それぞれの最も小さい値を比べて、大きいほうを使う。リセット時刻が分からない窓は、始まったばかりとして計算する。`anthropic_priority_weight`(デフォルト1.1)の分だけAnthropicを優先するので、Anthropicの値が約9%以上低くなるまではAnthropicを使う。Anthropicに戻すのは、差が `balance_margin_pct` 以上になったとき。`weekly_balance` と同じく、短い窓に余裕がある間だけ働く
+- `most_headroom` — 最も残りの少ない窓どうしを比べて、残量の多いほうを使う(Anthropicは5時間窓と週次窓、Ollamaはセッション窓と週次窓。読み取れた窓だけで比べる)。`anthropic_priority_weight` と `balance_margin_pct` は、ほかのポリシーと同じように働く。Fableだけの週次枠は含めない
 
-- `most_headroom` — 双方を「最も逼迫した窓」で比べ、余裕のある側を優先する。バックエンドは最初に尽きる窓までしか使えないので、観測できている窓の残量のうち最小のものを、その側の余裕とみなす(Anthropic: 5時間窓と週次窓。Ollama: セッション窓と週次窓。週次窓しか読めなければそれだけ)。`anthropic_priority_weight` と `balance_margin_pct` は他のポリシーと同じように働く。Fableだけの週次枠は比較に含めない
+どのポリシーでも、次の規則が先に働きます(上にあるものほど優先)。
 
-ポリシーに関係なく、常時2つのガードが働きます。
+1. Ollamaで `ollama_failure_threshold` 回続けて失敗したら(モデルが混雑しているときなど)、Anthropicに戻し、`reverse_failover_cooldown_seconds` の間はOllamaを使わない。Anthropicの5時間窓に `reverse_failover_min_5h_pct` 以上の残量があるときに限る
+2. Ollamaの残量が `ollama_min_remaining_pct` を下回っているときは、Ollamaに切り替えない(Anthropicの残量のほうがさらに少ないときを除く)
+3. Anthropicの残量が `quota.fallback_threshold_pct` を下回ったら、Ollamaに切り替える
 
-- **Ollama枯渇ガード** — Ollama側の残量が `ollama_min_remaining_pct` を下回っている場合はフェイルオーバー先にしない(袋小路を別の袋小路に取り替えるだけのため)
-- **逆フェイルオーバー** — Ollama Cloudは特定モデルへのアクセス集中時に遅延・失敗することがある。`ollama_failure_threshold` 回連続で失敗したらAnthropicへ戻す。ただしAnthropicの5時間窓に `reverse_failover_min_5h_pct` 以上の残量がある場合に限り、戻した後は `reverse_failover_cooldown_seconds` の間Ollamaを使わない
+## Ollamaのモデルを指定して使う
 
-さらに上位のハードガードとして、Anthropicの残量が `quota.fallback_threshold_pct` を下回った場合は、ポリシーに関係なくフェイルオーバーします。
+Claude CodeでOllama Cloudのモデルを指定すると(例: `/model glm-5.3-flash:cloud`)、Anthropicの残量に関係なく、プロキシがOllamaへ送ります。
 
-## Ollamaのモデルを意図的に使う
+Claude Codeは、指定されたモデル名が使えるかを、1トークンの `POST /v1/messages` を実際に送って確かめます。このリクエストもプロキシを通るので、Ollamaの応答を返せば、Claude Codeでそのモデルを使えます(Anthropicへ送ると404になり、`Model '...' not found` と表示されます)。
 
-フェイルオーバーはquotaで行き先を決めますが、**名前**で決めることもできます。Ollama Cloudにしか存在しないモデルをClaude Codeに指定すると、Anthropicのquotaの状態に関わらず、プロキシがそのままOllamaへ送ります。
-
-これが成立するのは、Claude Codeのモデル名検証の仕組みによります。Claude Codeは一覧を参照するのではなく、実際に1トークンの `POST /v1/messages` を送って結果を見ています。このリクエストは `ANTHROPIC_BASE_URL`、つまりこのプロキシを通ります。`glm-5.3-flash:cloud` をAnthropicへ中継しても404にしかならず、それがまさにClaude Codeの言う `Model '...' not found` です。代わりにOllamaから応答すれば、その名前は使えるようになります。
-
-どの名前が該当するかは、Ollama自身の一覧(`GET /api/tags`。リクエスト数に計上されない読み取り)から1時間ごとに取得します。`claude` で始まる名前とClaude Codeのエイリアス(`opus`、`sonnet` など)は、一覧や設定が何と言おうと決して逸らされません。
+Ollamaのモデルの一覧は、`GET /api/tags` から1時間ごとに取得します(quotaは消費しません)。`claude` で始まる名前と、Claude Codeのエイリアス(`opus`、`sonnet` など)は、一覧や設定にかかわらず、この機能ではOllamaへ送りません。
 
 ### `/model` の一覧に載せる
 
-毎回名前を打つ代わりに、`/model` の一覧へ載せるには次のようにします。
+次のコマンドで、`/model` の一覧から選べるようになります。
 
 ```bash
 claude-spillway models                         # Ollama Cloudが現在提供しているモデル
@@ -200,27 +199,20 @@ claude-spillway models --sync-picker           # 設定のフィルタに従っ�
 claude-spillway models --sync-picker --pick    # 登録するものを対話的に選ぶ
 ```
 
-20件が一括で並ぶと見づらく、ほとんどは開くことの無いモデルでしょう。`--pick` を
-付けると行番号で切り替えるチェックリストが出ます(`a` = 全選択、`n` = 全解除、
-Enter = 確定、`q` = 中止)。一覧の初期状態は設定ファイルに現在登録されている
-ものに合わされるため、繰り返し実行しても前回の選択が維持されます。このツールは
-状態ファイルを持たない設計であり、settings.json 自身が記憶領域です。対話端末が
-無い環境(スクリプト内など)には `--include` / `--exclude` を使います。fnmatch
-パターンを受け取り、繰り返しまたはカンマ区切りで指定でき、設定ファイルの
-フィルタを上書きします。
+`--pick` を付けると、載せるモデルを行番号で選べます(`a` = 全選択、`n` = 全解除、Enter = 確定、`q` = 中止)。今 `/model` に載せているものが、最初から選ばれた状態で表示されます。スクリプトなど端末の無い環境では、`--include` / `--exclude` でパターン(`*` などのワイルドカード)を指定してください。複数回の指定とカンマ区切りに対応し、設定ファイルのフィルタより優先されます。
 
-`--sync-picker` は `~/.claude/settings.json` の `modelPicker` キーを書き換えます(パス・フィルタ・ラベルはいずれも設定ファイルの `direct_models.picker` から取ります)。同ファイルの他のキーには触れず、書き換え前の内容は同じ場所に退避します。Claude Codeを再起動すれば一覧に出ます。
+`--sync-picker` は `~/.claude/settings.json` の `modelPicker` キーを書き換えます(パス・フィルタ・ラベルは、設定ファイルの `direct_models.picker` で変えられます)。ほかのキーは変更せず、書き換える前の内容を同じ場所に残します。Claude Codeを再起動すると一覧に出ます。
 
-選択したあとの挙動はこのプロキシではなくClaude Code自身の機能です。Claude Codeは選択内容を同じファイルの `model` キーへ保存し、次回起動時に復元します。
+選んだモデルは、Claude Codeが同じファイルの `model` キーに保存し、次に起動したときにも使います。
 
-各行には `behavesAs`(既定 `claude-sonnet-5`)が付きます。これは実質必須です。Claude Codeは、動作中のリリースがカタログを持たないモデルの行をそもそも表示しません。また無しで使うと起動のたびに警告が出て、コンテキスト窓は200kと仮定されます。それより長い窓を持つモデルは `picker.extended_context` に列挙すると、行が `…:cloud[1m]` として書き出されます。この印はOllamaへ送出する直前にプロキシが取り除きます。
+各行には `behavesAs`(既定 `claude-sonnet-5`)を付けます。これが無いと、Claude Codeは自分の知らないモデルを一覧に表示しません。コンテキスト長は200kとして扱われるので、それより長いモデルは `picker.extended_context` に書いてください。モデル名が `…:cloud[1m]` として登録されます(`[1m]` は、プロキシがOllamaへ送る前に取り除きます)。
 
-### 2つの注意点
+### 注意点
 
-- **トークン数の見積もり** — Claude Codeは選択中のモデル名でAnthropicにトークン数を問い合わせますが、Anthropicは知らない名前に404を返すため、コンテキスト残量の表示が盲目になります。直結対象のモデルでは、モデル名を `count_tokens_stand_in` に差し替えて中継し、別トークナイザによる概算を返します(何も得られないよりはまし)。Ollamaへは投げません。互換シムがこのエンドポイントで不安定なためです
-- **quotaによるルーティングには影響しない** — 直結リクエストはバックエンドのモードを動かさず、逆フェイルオーバーの判定にも数えられず、`ollama_min_remaining_pct` にも阻まれません。そのモデルを名指ししたのはユーザーであり、プロキシが判断を上書きすべきではないからです。また、名指ししたモデルが混雑していても、他のすべてのトラフィックの行き先を変えてはなりません。件数は `direct_models` として別枠で報告されます
+- **トークン数は概算です。** Ollamaのモデル名でAnthropicにトークン数を問い合わせると404になるため、`count_tokens_stand_in` のモデル名に置き換えて問い合わせます。トークナイザが違うので、コンテキストの残量の表示は目安です
+- **残量による切り替えとは別に扱います。** モデルを指定したリクエストは、Ollamaの残量が `ollama_min_remaining_pct` を下回っていても送ります。失敗しても、ほかのリクエストの送り先には影響しません。件数は `direct_models` として別に表示します
 
-`direct_models.enabled: false` にすると、これらをすべて無効化して純粋にquotaのみでルーティングします。
+`direct_models.enabled: false` にすると、この機能を無効にして、残量だけで送り先を決めます。
 
 ## インストール
 
@@ -230,7 +222,7 @@ Python 3.11以降と[uv](https://docs.astral.sh/uv/)が必要です。
 uv tool install claude-spillway
 ```
 
-インストールせずに実行することもできます:
+インストールせずに試すこともできます:
 
 ```bash
 uvx --from claude-spillway claude-spillway serve
@@ -269,32 +261,26 @@ uv sync
    claude
    ```
 
-4. (任意) 別のターミナルでquota状況をリアルタイム監視できます:
+4. (任意) 別のターミナルで残量を確認できます:
 
    ```bash
    claude-spillway monitor
    ```
 
-   claude-spillwayはAnthropicの認証情報を自前で保持せず、Claude Codeが送って
-   きたものを借りる設計です。そのため、少なくとも1回リクエストが通るまで
-   `monitor`は「待機中」と表示し続けます。それ以降は自発的にポーリングを行い、
-   使用量エンドポイントの読み取りはquotaを消費しないため、操作していない間も
-   表示は最新に保たれます。
+   Claude Codeから最初のリクエストが届くまでは「待機中」と表示します
+   (残量の確認に、Claude Codeが送ってきた認証情報を使うためです)。
+   その後は、操作していない間も自動で更新します。
 
-5. (任意) 同じ内容は <http://127.0.0.1:8787/_spillway/> でブラウザからも
-   見られます。`serve`の起動時と`monitor`の画面にURLが表示されるため、
-   覚えておく必要はありません。
+5. (任意) <http://127.0.0.1:8787/_spillway/> を開くと、同じ内容をブラウザで
+   見られます。URLは`serve`の起動時と`monitor`の画面にも表示します。
 
-   ページはプロキシ自身が配信するため、別のプロセスを動かす必要はなく、
-   ネットワークから何も読み込みません。両バックエンドの残量・リセットまでの
-   カウントダウン・切替閾値を並べて表示し、自動で更新されます。プロキシが
-   応答しなくなると即座に赤くなりますが、これは早く気づく価値のある状態です。
-   `ANTHROPIC_BASE_URL`をここに向けている間は、Claude CodeからAnthropicへも
-   到達できなくなるためです。
+   プロキシが止まると、ページの表示が赤くなります。`ANTHROPIC_BASE_URL`を
+   設定している間は、プロキシが止まるとClaude Codeも使えなくなるので、
+   赤くなっていないかを確認してください。
 
-実際の資格情報を使わずに一連の流れを試したい場合は、同梱のダミーサーバーが使えます。[`scripts/manual_smoketest/`](scripts/manual_smoketest/)を参照してください。
+実際のアカウントを使わずに動作を試すには、同梱のダミーサーバーを使ってください([`scripts/manual_smoketest/`](scripts/manual_smoketest/))。
 
-毎回手で起動する代わりに、systemdユーザーサービスとして常駐させることもできます。スクリプト1つで完結します。
+systemdのユーザーサービスとして常駐させるには、次のスクリプトを実行します。
 
 ```bash
 ./scripts/install-service.sh
@@ -302,49 +288,49 @@ uv sync
 
 何が設定されるか、更新・削除の手順は [docs/service.ja.md](docs/service.ja.md) を参照してください。
 
-Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windows.ja.md) にWindows側・WSL側両方のClaude Code拡張への設定方法をまとめています。
+Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windows.ja.md) に、Windows側とWSL側それぞれのClaude Code拡張機能の設定方法をまとめています。
 
 ## 設定
 
 全項目は[`config.example.yaml`](config.example.yaml)を参照してください。
 
-`-c` を省略した場合、次の順で設定ファイルを探索します:
+`-c` を省略すると、次の順に設定ファイルを探します:
 
 1. 環境変数 `CLAUDE_SPILLWAY_CONFIG` が指すパス
-2. `~/.config/claude-spillway/config.yaml`(`$XDG_CONFIG_HOME` を尊重。Windowsでは `%APPDATA%\claude-spillway\config.yaml`)
+2. `~/.config/claude-spillway/config.yaml`(`$XDG_CONFIG_HOME` があればその下。Windowsでは `%APPDATA%\claude-spillway\config.yaml`)
 
-どちらにも無い場合は組み込みのデフォルト値で起動します。主な項目:
+どちらにも無ければ、デフォルト値で起動します。主な項目:
 
 | 項目 | デフォルト | 説明 |
 |---|---|---|
-| `listen.host` / `listen.port` | `127.0.0.1` / `8787` | claude-spillwayの待受アドレス |
+| `listen.host` / `listen.port` | `127.0.0.1` / `8787` | 待ち受けるアドレスとポート |
 | `anthropic.base_url` | `https://api.anthropic.com` | Anthropic APIのエンドポイント |
 | `ollama.base_url` | `https://ollama.com` | Ollama Cloudのエンドポイント |
-| `ollama.api_key` | — | Ollama CloudのAPIキー(`${ENV_VAR}`形式で環境変数展開可) |
+| `ollama.api_key` | — | Ollama CloudのAPIキー(`${ENV_VAR}` の形で環境変数を参照できる) |
 | `ollama.session_file` | `<設定ディレクトリ>/ollama-session.json` | `ollama-login` がollama.comのセッションを保存する場所(取得のたびに読み直す) |
 | `ollama.session_cookie` | — | `__Secure-session` Cookieの値を直接指定する場合に使う。`session_file` より優先 |
 | `ollama.usage_page_interval_seconds` | `120.0` | ollama.comの設定ページを読む間隔(秒) |
-| `quota.fallback_threshold_pct` | `10.0` | この残量%を下回るとフェイルオーバーする |
-| `quota.recovery_threshold_pct` | `20.0` | この残量%まで回復すると切り戻す |
-| `quota.probe_interval_seconds` | `60.0` | バックグラウンドプローブがquotaを再取得する間隔 |
-| `quota.use_usage_endpoint` | `true` | OAuth使用量エンドポイントからquotaを読む(quota消費なし) |
-| `quota.persist_readings` | `true` | 各アカウントの直近の観測値をディスクに残し、起動時に復元する |
+| `quota.fallback_threshold_pct` | `10.0` | 残量がこの%を下回るとOllamaに切り替える |
+| `quota.recovery_threshold_pct` | `20.0` | 残量がこの%まで回復するとAnthropicに戻す |
+| `quota.probe_interval_seconds` | `60.0` | 残量を読み直す間隔(秒) |
+| `quota.use_usage_endpoint` | `true` | OAuthの使用量エンドポイントから残量を読む(quotaは消費しない) |
+| `quota.persist_readings` | `true` | 各アカウントで最後に読み取った値を保存し、起動時に復元する |
 | `routing.policy` | `anthropic_first` | `anthropic_first` / `weekly_balance` / `burn_rate_balance` / `most_headroom` |
-| `routing.anthropic_only_models` | `[]` | フェイルオーバーでOllamaへ送らないモデル名のパターン(例: `claude-fable-*`) |
-| `routing.anthropic_priority_weight` | `1.1` | burn_rate_balance: Anthropic側の優先度 |
-| `routing.ollama_min_remaining_pct` | `5.0` | Ollama側がこの残量%を下回ったらフェイルオーバーしない |
-| `routing.ollama_failure_threshold` | `5` | この回数連続で失敗したらAnthropicへ戻す |
+| `routing.anthropic_only_models` | `[]` | Ollamaに切り替えないモデル名のパターン(例: `claude-fable-*`) |
+| `routing.anthropic_priority_weight` | `1.1` | 残量を比べるときにAnthropicを優先する度合い |
+| `routing.ollama_min_remaining_pct` | `5.0` | Ollamaの残量がこの%を下回ったら、Ollamaに切り替えない |
+| `routing.ollama_failure_threshold` | `5` | Ollamaでこの回数続けて失敗したら、Anthropicに戻す |
 | `model_mapping.rules` / `model_mapping.default` | — | Anthropicのモデル名 -> Ollama側のモデル名 |
-| `direct_models.enabled` | `true` | Ollamaにしか無いモデル名なら、名前を根拠にそちらへ直結する |
-| `direct_models.discover` | `true` | その名前をOllama自身の一覧から取得する |
-| `direct_models.extra` | `[]` | 取得した一覧に加えて直結対象として扱う名前 |
-| `direct_models.count_tokens_stand_in` | `claude-sonnet-5` | 直結対象のトークン数見積もり時に代役として送るモデル |
+| `direct_models.enabled` | `true` | Ollamaのモデル名を指定したリクエストを、Ollamaへ送る |
+| `direct_models.discover` | `true` | 対象のモデル名をOllamaの一覧から取得する |
+| `direct_models.extra` | `[]` | 一覧のほかに対象にするモデル名 |
+| `direct_models.count_tokens_stand_in` | `claude-sonnet-5` | トークン数を見積もるときに、代わりに使うモデル名 |
 | `direct_models.picker.settings_path` | `~/.claude/settings.json` | `models --sync-picker` が更新する設定ファイル |
-| `direct_models.picker.behaves_as` | `claude-sonnet-5` | これらの行に対してClaude Codeが流用する、既知モデルのクライアント側の扱い |
-| `direct_models.picker.extended_context` | `[]` | 1Mトークンのコンテキストを主張させるパターン |
+| `direct_models.picker.behaves_as` | `claude-sonnet-5` | Claude Codeに、どのモデルと同じ扱いをさせるか |
+| `direct_models.picker.extended_context` | `[]` | コンテキスト長を1Mトークンとして登録するモデル名のパターン |
 | `accounts.profiles` | `[]` | 起動ラッパーが選択肢とするClaudeアカウント(`name` / `config_dir` / `projects` / `frozen`)。`claude-spillway account add` で追加、`account freeze` / `unfreeze` で凍結・解除できる |
 | `accounts.selection` | `most_remaining` | `most_remaining`(余裕が最も大きいアカウント) / `first`(常に先頭) |
-| `accounts.prefer_margin_pct` | `10.0` | 最良との差がこのポイント以内なら、先に書いたアカウントを選ぶ |
+| `accounts.prefer_margin_pct` | `10.0` | 最も余裕のあるアカウントとの差がこのポイント以内なら、先に書いたアカウントを選ぶ |
 | `accounts.sticky_minutes` | `300.0` | 選んだアカウントを、同じディレクトリで使い続ける時間(分) |
 | `accounts.consider_fable` | `true` | アカウントの余裕にFableだけの週次枠を含める |
 
@@ -352,14 +338,14 @@ Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windo
 
 ### 表示言語
 
-CLIのヘルプや`monitor`のTUIは、デフォルトでは英語で表示され、環境のロケール(`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`のいずれかが`ja`始まり)が日本語の場合のみ日本語で表示されます。`CLAUDE_SPILLWAY_LANG`で明示的に上書きできます:
+CLIのヘルプと`monitor`の画面は、ロケール(`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`)が日本語なら日本語で、それ以外は英語で表示します。`CLAUDE_SPILLWAY_LANG`で指定することもできます:
 
 ```bash
 CLAUDE_SPILLWAY_LANG=en claude-spillway monitor  # 英語に固定
 CLAUDE_SPILLWAY_LANG=ja claude-spillway monitor  # 日本語に固定
 ```
 
-なお、`logging`経由のログメッセージは、grepや検索のしやすさを優先して常に英語で出力されます。
+ログは、検索しやすいように常に英語で出力します。
 
 ## 開発
 
@@ -369,21 +355,20 @@ uv run ruff check .  # lint
 ```
 
 ```bash
-claude-spillway demo                                         # 作りもののデータでダッシュボードを配信(http://127.0.0.1:8788/_spillway/)
+claude-spillway demo                                         # 架空のデータでダッシュボードを配信(http://127.0.0.1:8788/_spillway/)
 claude-spillway monitor --port 8788                          # 同じデータをTUIで見る
 uv run --extra login python scripts/dashboard_screenshot.py  # READMEの画像を撮り直す(デモのデータから)
 ```
 
-テストはモード切替・ヒステリシスのロジックも含めてリクエスト/レスポンスの全経路を`httpx.MockTransport`で検証しているため、オフラインで実行でき、実際のAnthropic/Ollamaのquotaも一切消費しません。
+テストは通信を`httpx.MockTransport`で置き換えているので、オフラインで実行でき、AnthropicとOllamaのquotaも消費しません。
 
 ## ステータス
 
-まだ初期段階のプロジェクトです。個人利用のために作り、他の人にも役立つかもしれないと考えて公開しています。AnthropicおよびOllamaとは無関係の非公式プロジェクトです。
+まだ初期段階のプロジェクトです。自分で使うために作り、ほかの人にも役立つかもしれないと考えて公開しています。AnthropicともOllamaとも関係の無い、非公式のプロジェクトです。
 
 ## 支援
 
-claude-spillwayがレート制限による中断を防ぐのに役立ったら、
-[コーヒーをおごって](https://buymeacoffee.com/akivajp)いただけると嬉しいです。
+claude-spillwayが役に立ったら、[コーヒーをおごって](https://buymeacoffee.com/akivajp)いただけると嬉しいです。
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=flat-square&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/akivajp)
 
