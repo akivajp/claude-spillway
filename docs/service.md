@@ -66,7 +66,7 @@ Point Claude Code at the proxy in `~/.claude/settings.json`:
 
 `API_FORCE_IDLE_TIMEOUT=0` lifts the 5-minute streaming idle timeout, which is
 worth setting because Ollama models tend to pause between chunks while in
-fallback. See the [README](../README.md) for the rest.
+fallback. The other variables are in the [WSL guide](wsl-windows.md).
 
 ## Day to day
 
