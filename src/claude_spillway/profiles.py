@@ -35,7 +35,13 @@ from typing import Any
 
 import yaml
 
-from .config import AccountProfile, AccountsConfig, Settings, resolve_config_path
+from .config import (
+    AccountProfile,
+    AccountsConfig,
+    Settings,
+    replace_file_keeping_backup,
+    resolve_config_path,
+)
 from .login import user_data_dir
 
 #: Names the account for one session, overriding every other rule.
@@ -781,18 +787,7 @@ def write_config_with_backup(path: Path, text: str) -> Path | None:
     設定ファイルへ ``text`` を書き込む。元の内容は控えを残す。
     控えのパスを返す(新規作成の場合は ``None``)。
     """
-    backup: Path | None = None
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        backup = path.with_name(f"{path.name}.spillway-bak-{time.strftime('%Y%m%d%H%M%S')}")
-        backup.write_bytes(path.read_bytes())
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    if backup is not None:
-        # 元のファイルの権限を引き継ぐ / carry the original's permissions over
-        os.chmod(temporary, path.stat().st_mode & 0o777)
-    os.replace(temporary, path)
-    return backup
+    return replace_file_keeping_backup(path, text)
 
 
 # ----------------------------------------------------------------------

@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from claude_spillway.config import (
     CONFIG_ENV_VAR,
+    ModelPickerConfig,
     OllamaConfig,
     Settings,
     default_config_candidates,
@@ -20,6 +22,8 @@ from claude_spillway.config import (
     save_ollama_session,
     user_config_dir,
 )
+from claude_spillway.models import sync_model_picker
+from claude_spillway.profiles import write_config_with_backup
 
 
 @pytest.fixture(autouse=True)
@@ -140,3 +144,46 @@ def test_missing_or_broken_session_file_means_no_session(tmp_path: Path) -> None
 
 def test_session_file_defaults_to_the_user_config_dir() -> None:
     assert OllamaConfig().session_file_path() == user_config_dir() / "ollama-session.json"
+
+
+def _write_config(path: Path) -> Path | None:
+    return write_config_with_backup(path, "accounts: {}\n")
+
+
+def _write_settings(path: Path) -> Path | None:
+    return sync_model_picker(["glm-5.3-flash"], ModelPickerConfig(settings_path=str(path)))[2]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+@pytest.mark.parametrize("write", [_write_config, _write_settings])
+def test_rewriting_a_private_file_keeps_it_and_its_backup_private(
+    tmp_path: Path, write: Callable[[Path], Path | None]
+) -> None:
+    # どちらのファイルもAPIキーを含みうる。控えも含めて、元より緩い権限にしない。
+    # Either file can hold an API key: neither it nor the backup may become more readable.
+    target = tmp_path / "file"
+    target.write_text("{}", encoding="utf-8")
+    target.chmod(0o600)
+    backup = write(target)
+    assert backup is not None
+    assert [p.stat().st_mode & 0o777 for p in (target, backup)] == [0o600, 0o600]
+    assert backup.read_text(encoding="utf-8") == "{}"
+    assert sorted(tmp_path.iterdir()) == sorted([target, backup])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege on Windows")
+@pytest.mark.parametrize("write", [_write_config, _write_settings])
+def test_rewriting_through_a_symlink_keeps_the_link(
+    tmp_path: Path, write: Callable[[Path], Path | None]
+) -> None:
+    # docs/service.md は config.yaml をdotfilesへのリンクにする使い方を案内している。
+    # docs/service.md suggests linking config.yaml into a dotfiles repository.
+    real = tmp_path / "dotfiles" / "file"
+    real.parent.mkdir()
+    real.write_text("{}", encoding="utf-8")
+    link = tmp_path / "file"
+    link.symlink_to(real)
+    backup = write(link)
+    assert link.is_symlink()
+    assert real.read_text(encoding="utf-8") != "{}"
+    assert backup is not None and backup.parent == tmp_path

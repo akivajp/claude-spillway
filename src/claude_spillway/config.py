@@ -229,6 +229,57 @@ def save_ollama_session(path: Path, cookie: str, expires: float | None) -> None:
     os.replace(tmp, path)
 
 
+def replace_file_keeping_backup(path: Path, text: str) -> Path | None:
+    """Rewrite a file the person owns, keeping a copy of what was there.
+
+    Either file this is used for (this tool's config, Claude Code's settings)
+    can hold an API key, so the new file and the copy get the original's
+    permissions from the moment they are created. A symlink is followed, so a
+    file kept in a dotfiles repository is updated there instead of the link
+    being replaced. The write is atomic. Returns the copy's path, or ``None``
+    when the file is new.
+
+    利用者のファイルを書き換える。元の内容は控えを残す。
+    対象のファイル(このツールの設定、Claude Codeの設定)はどちらもAPIキーを含みうる
+    ため、新しいファイルと控えは、作成した時点から元のファイルと同じ権限にする。
+    シンボリックリンクは辿る。dotfilesのリポジトリに置いたファイルは、リンクを
+    置き換えるのではなくリンク先を更新する。書き込みはアトミックに行う。
+    控えのパスを返す(新規作成の場合は ``None``)。
+    """
+
+    def create(target: Path, data: bytes, mode: int | None) -> None:
+        # 緩い権限で残っている古いファイルを引き継がないよう、先に消す。
+        # Remove a leftover first, so its (possibly looser) mode is not reused.
+        target.unlink(missing_ok=True)
+        fd = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o666 if mode is None else mode,
+        )
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            # umaskで落ちた分を戻す / restore what the umask took away
+            os.chmod(target, mode)
+
+    real = Path(os.path.realpath(path))
+    real.parent.mkdir(parents=True, exist_ok=True)
+    backup: Path | None = None
+    mode: int | None = None
+    if real.exists():
+        mode = real.stat().st_mode & 0o777
+        backup = path.with_name(f"{path.name}.spillway-bak-{time.strftime('%Y%m%d%H%M%S')}")
+        create(backup, real.read_bytes(), mode)
+    temporary = real.with_name(f"{real.name}.spillway-tmp")
+    try:
+        create(temporary, text.replace("\n", os.linesep).encode("utf-8"), mode)
+        os.replace(temporary, real)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+    return backup
+
+
 class QuotaConfig(BaseModel):
     #: Fail over to Ollama once the remaining ratio drops below this percentage.
     #: この残量%%を下回ったらOllamaへフェイルオーバーする

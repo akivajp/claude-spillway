@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import DirectModelsConfig, ModelPickerConfig
+from .config import DirectModelsConfig, ModelPickerConfig, replace_file_keeping_backup
 
 #: Suffixes Ollama uses to mark a cloud-hosted model. Both spellings resolve to
 #: the same model, so they are stripped before comparing names.
@@ -416,16 +416,7 @@ def sync_model_picker(
     if dry_run:
         return path, options, None
 
-    backup: Path | None = None
-    if path.exists():
-        backup = path.with_name(f"{path.name}.spillway-bak-{time.strftime('%Y%m%d%H%M%S')}")
-        backup.write_bytes(path.read_bytes())
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-    temporary = path.with_name(f"{path.name}.spillway-tmp")
-    temporary.write_text(
-        json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    backup = replace_file_keeping_backup(
+        path, json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
     )
-    temporary.replace(path)
     return path, options, backup
