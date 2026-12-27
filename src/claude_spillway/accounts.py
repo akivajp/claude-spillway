@@ -203,6 +203,73 @@ def parse_account_uuid(body: bytes) -> str | None:
 
 
 @dataclass
+class _SavedAccount:
+    """One account as read back from the state file.
+
+    状態ファイルから読み戻した1アカウント分の記録。
+    """
+
+    account_uuid: str | None
+    organization_id: str | None
+    last_request_at: float | None
+    snapshot: QuotaSnapshot
+
+
+def _join_snapshots(one: QuotaSnapshot, two: QuotaSnapshot) -> QuotaSnapshot:
+    """The newer of two readings of one account, with the newer Fable allowance.
+
+    同じアカウントの2つの観測値のうち新しい方。Fableの枠は別の時刻に観測されるので、
+    それも新しい方を採る。
+    """
+    older, newer = sorted((one, two), key=lambda snapshot: snapshot.observed_at)
+    if (older.observed_at_7d_fable or 0.0) > (newer.observed_at_7d_fable or 0.0):
+        return dataclasses.replace(
+            newer,
+            utilization_7d_fable=older.utilization_7d_fable,
+            reset_7d_fable=older.reset_7d_fable,
+            observed_at_7d_fable=older.observed_at_7d_fable,
+        )
+    return newer
+
+
+def _join_saved(saved: list[_SavedAccount]) -> list[_SavedAccount]:
+    """Join the entry without a UUID to the one that has it, per organization.
+
+    Versions up to 0.11.1 kept two entries for one account when only some of
+    its requests carried a UUID. Left alone if the organization has several
+    UUIDs: nothing says which of them the entry belongs to.
+
+    組織ごとに、UUIDの無い記録を、UUIDのある記録へまとめる。
+    0.11.1 までは、UUIDを運ぶリクエストと運ばないリクエストが混ざると、1つの
+    アカウントを2件として記録していた。組織内に複数のUUIDがある場合は、どれの
+    ものか決められないので、そのままにする。
+    """
+    joined = list(saved)
+    for blank in saved:
+        if blank.account_uuid is not None or blank.organization_id is None:
+            continue
+        named = [
+            item
+            for item in joined
+            if item.account_uuid is not None and item.organization_id == blank.organization_id
+        ]
+        if len(named) != 1:
+            continue
+        # 古い方の位置に置く(先頭のアカウントには特別な役割があるため)。
+        # Keep the earlier position: the first account has a role of its own.
+        blank_at, named_at = joined.index(blank), joined.index(named[0])
+        times = [t for t in (blank.last_request_at, named[0].last_request_at) if t is not None]
+        joined[min(blank_at, named_at)] = _SavedAccount(
+            account_uuid=named[0].account_uuid,
+            organization_id=blank.organization_id,
+            last_request_at=max(times, default=None),
+            snapshot=_join_snapshots(blank.snapshot, named[0].snapshot),
+        )
+        del joined[max(blank_at, named_at)]
+    return joined
+
+
+@dataclass
 class Account:
     """One Claude account as seen by the proxy: its tracker and probe state.
 
@@ -373,7 +440,7 @@ class AccountRegistry:
         組織によって、改めて対応付けられる。
         """
         now = time.time() if now is None else now
-        restored: list[Account] = []
+        saved: list[_SavedAccount] = []
         entries = state.get("accounts") if isinstance(state, Mapping) else None
         for entry in entries if isinstance(entries, list) else []:
             if not isinstance(entry, Mapping):
@@ -386,15 +453,27 @@ class AccountRegistry:
             if now - snapshot.observed_at > _STATE_MAX_AGE_SECONDS:
                 continue
             last_request_at = entry.get("last_request_at")
+            saved.append(
+                _SavedAccount(
+                    account_uuid=account_uuid,
+                    organization_id=organization_id,
+                    last_request_at=(
+                        float(last_request_at)
+                        if isinstance(last_request_at, (int, float))
+                        else None
+                    ),
+                    snapshot=snapshot,
+                )
+            )
+        restored: list[Account] = []
+        for item in _join_saved(saved):
             account = Account(
                 tracker=self._tracker_factory(),
-                account_uuid=account_uuid,
-                organization_id=organization_id,
-                last_request_at=(
-                    float(last_request_at) if isinstance(last_request_at, (int, float)) else None
-                ),
+                account_uuid=item.account_uuid,
+                organization_id=item.organization_id,
+                last_request_at=item.last_request_at,
             )
-            account.tracker.observe(snapshot.rolled_over(now))
+            account.tracker.observe(item.snapshot.rolled_over(now))
             restored.append(account)
         if restored:
             # 起動時からある帰属先の無いアカウントと入れ替える。
@@ -525,19 +604,7 @@ class AccountRegistry:
         """
         if not organization_id or account.organization_id == organization_id:
             return account
-        # 同じUUID(UUIDが無ければ無いもの同士)で、この組織に既にあるアカウントを探す。
-        # Look for an account already known in this organization with the same
-        # UUID (or, without one, likewise without).
-        other = next(
-            (
-                candidate
-                for candidate in self._accounts
-                if candidate is not account
-                and candidate.account_uuid == account.account_uuid
-                and candidate.organization_id == organization_id
-            ),
-            None,
-        )
+        other = self._known_in(organization_id, account)
         if other is None:
             if account.organization_id is None:
                 # 初めて組織が分かった。空欄を埋めるだけでよい。
@@ -562,11 +629,43 @@ class AccountRegistry:
             self._by_credential = {
                 key: value for key, value in self._by_credential.items() if value is not account
             }
+        if other.account_uuid is None:
+            # UUID無しで知っていたアカウントのUUIDが分かった。
+            # The UUID of an account known without one has turned up.
+            other.account_uuid = account.account_uuid
         fingerprint = credential_fingerprint(headers)
         if fingerprint is not None:
             self._bind(fingerprint, other)
         self._touch(other)
         return other
+
+    def _known_in(self, organization_id: str, account: Account) -> Account | None:
+        """Find ``account`` among the accounts already known in an organization.
+
+        The same UUID (or none on both sides) is a match. One account can also
+        be seen both ways: Claude Code sends the UUID only when its config
+        records a sign-in, so a token shared through the environment comes
+        without one until somebody signs in. So a missing UUID matches too, as
+        long as the organization has only one candidate.
+
+        ``account`` と同じものを、その組織で既に知っているアカウントから探す。
+        UUIDが同じ(または双方とも無い)なら一致とする。1つのアカウントが両方の形で
+        現れることもある。Claude CodeがUUIDを送るのは、設定にサインインの記録が
+        あるときだけなので、環境変数で共有したトークンには、誰かがサインインするまで
+        UUIDが付かない。そのため、片方にUUIDが無い場合も、その組織の候補が1つだけなら
+        一致とみなす。
+        """
+        known = [
+            candidate
+            for candidate in self._accounts
+            if candidate is not account and candidate.organization_id == organization_id
+        ]
+        for candidate in known:
+            if candidate.account_uuid == account.account_uuid:
+                return candidate
+        if len(known) == 1 and (account.account_uuid is None or known[0].account_uuid is None):
+            return known[0]
+        return None
 
     def _touch(self, account: Account) -> None:
         """Mark ``account`` as the one used most recently.

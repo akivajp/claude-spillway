@@ -5,6 +5,7 @@ Claudeアカウントの見分けと、アカウントごとのquota追跡のテ
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 from dataclasses import replace
@@ -21,7 +22,13 @@ from claude_spillway.accounts import (
 from claude_spillway.backends import ProxyBackends
 from claude_spillway.config import Settings
 from claude_spillway.proxy_app import create_app
-from claude_spillway.quota import BackendMode, OllamaSnapshot, OllamaState, QuotaTracker
+from claude_spillway.quota import (
+    BackendMode,
+    OllamaSnapshot,
+    OllamaState,
+    QuotaSnapshot,
+    QuotaTracker,
+)
 
 _PERSONAL = "11111111-aaaa-4aaa-8aaa-111111111111"
 _TEAM = "22222222-bbbb-4bbb-8bbb-222222222222"
@@ -201,6 +208,33 @@ def test_refreshed_token_without_a_uuid_is_recognised_by_organization() -> None:
     # The label and id come from the organization, so they outlive the token.
     assert registry.label(first) == "org-org-a"
     assert first.id == "org:org-a"
+
+
+@pytest.mark.parametrize("uuids", [(None, _PERSONAL), (_PERSONAL, None)])
+def test_one_account_seen_with_and_without_a_uuid(uuids: tuple[str | None, str | None]) -> None:
+    """UUIDの有無が混ざっても、同じ組織なら1つのアカウントとして数えること。
+
+    A shared token carries no UUID until somebody signs in; it is still one account.
+    """
+    registry = _registry()
+    old, new = {"authorization": "Bearer old"}, {"authorization": "Bearer new"}
+    first = registry.confirm(registry.resolve(old, lambda: uuids[0]), old, "org-a")
+    second = registry.confirm(registry.resolve(new, lambda: uuids[1]), new, "org-a")
+    assert second is first and registry.accounts == [first]
+    assert first.account_uuid == _PERSONAL
+    assert registry.resolve(old, create=False) is registry.resolve(new, create=False) is first
+
+
+def test_a_missing_uuid_is_not_guessed_among_several_members() -> None:
+    """同じ組織に複数のUUIDがあれば、UUIDの無いリクエストをどれかに決めつけないこと。
+
+    In a team, nothing says which member a request without a UUID belongs to.
+    """
+    registry = _registry()
+    for token, uuid in (("a", _PERSONAL), ("b", _TEAM), ("c", None)):
+        headers = {"authorization": f"Bearer {token}"}
+        registry.confirm(registry.resolve(headers, lambda uuid=uuid: uuid), headers, "org-a")
+    assert [account.account_uuid for account in registry.accounts] == [_PERSONAL, _TEAM, None]
 
 
 def test_least_recently_used_account_is_dropped_over_the_cap() -> None:
@@ -550,6 +584,50 @@ def test_a_restored_account_is_picked_up_by_its_next_request() -> None:
     new = {"authorization": "Bearer after-restart"}
     assert after.confirm(after.resolve(new, lambda: None), new, "org-a") is restored
     assert after.accounts == [restored]
+
+
+def test_an_account_saved_twice_is_joined_on_restore() -> None:
+    """0.11.1 までの版が2件に分けて保存した1つのアカウントを、復元時にまとめること。
+
+    新しい方の観測値を採り、Fableの枠はそれを後に観測した方から採る。
+    """
+    now = 1_800_000_000.0
+    week = now + 86400
+
+    def entry(uuid: str | None, organization: str, reading: QuotaSnapshot) -> dict:
+        return {
+            "account_uuid": uuid,
+            "organization_id": organization,
+            "last_request_at": reading.observed_at,
+            "snapshot": dataclasses.asdict(reading),
+        }
+
+    old = _reading(0.1, now + 600, 0.2, week, now - 900)
+    new = dataclasses.replace(
+        _reading(0.5, now + 600, 0.6, week, now - 60),
+        utilization_7d_fable=0.9,
+        observed_at_7d_fable=now - 5000,
+    )
+    state = {
+        "accounts": [
+            entry(None, "org-a", old),
+            entry(_TEAM, "org-b", old),
+            entry(_PERSONAL, "org-a", new),
+        ]
+    }
+    registry = _registry()
+    assert registry.restore_state(state, now) == 2
+    joined, other = registry.accounts
+    assert (joined.account_uuid, joined.organization_id) == (_PERSONAL, "org-a")
+    assert joined.last_request_at == now - 60 and other.account_uuid == _TEAM
+    snapshot = joined.tracker.last_snapshot
+    assert snapshot.utilization_5h == pytest.approx(0.5)
+    assert snapshot.utilization_7d_fable == pytest.approx(old.utilization_7d_fable)
+
+    # 組織内にUUIDが複数あれば、どれのものか決められないので、まとめない。
+    # Several UUIDs in the organization: left alone.
+    state["accounts"][1]["organization_id"] = "org-a"
+    assert _registry().restore_state(state, now) == 3
 
 
 def test_unusable_saved_state_is_ignored() -> None:

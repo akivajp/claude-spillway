@@ -42,7 +42,7 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 
 1つのclaude-spillwayを、複数のClaudeアカウントで共用できます(例: あるウィンドウは個人のサブスクリプション、別のウィンドウはTeamのアカウント)。残量の確認と切り替えの判定は、アカウントごとに行います。片方のquotaが尽きても、もう片方は引き続きAnthropicを使います。Ollama Cloudの状態は全アカウントで共通です。
 
-- アカウントは、Claude Codeがリクエスト本文に載せるアカウント識別子(`metadata.user_id` 内の `account_uuid`)と、レスポンスの `anthropic-organization-id`(組織)で見分けます。数時間ごとに更新されるOAuthトークンが変わっても、同じアカウントとして扱います。どちらも無い場合は、認証情報ごとに別のアカウントとして扱います。
+- アカウントは、Claude Codeがリクエスト本文に載せるアカウント識別子(`metadata.user_id` 内の `account_uuid`)と、レスポンスの `anthropic-organization-id`(組織)で見分けます。数時間ごとに更新されるOAuthトークンが変わっても、同じアカウントとして扱います。環境変数で共有したトークンのように識別子が付かない場合は、組織が同じなら同じアカウントとみなします(その組織で識別子の違うアカウントを2つ以上使っているときは、どれのものか分からないので別に数えます)。どちらも無い場合は、認証情報ごとに別のアカウントとして扱います。
 - ダッシュボードとTUIは、アカウントが2つ以上あるときだけ、Anthropicのカード(表)をアカウントごとに並べます。`/_spillway/status` の `accounts` に全アカウントの内訳が入り、最上位の `mode` / `anthropic` は、最後に使ったアカウントの値です。
 - Fableだけの週次枠(Claude Codeが「Fable limit」と表示するもの)も、アカウントごとに表示します。Anthropicはこの枠を、Fableへのリクエストの応答にだけ `anthropic-ratelimit-unified-7d_oi-*` ヘッダーで返すため、値はFableを使ったときにしか更新されません(値を取得した時刻も表示します)。この枠が尽きても他のモデルは使えるので、フェイルオーバーの判定には使いません。
 - 各アカウントで最後に読み取った値(使用率・リセット時刻)は `~/.local/share/claude-spillway/accounts-state.json` に保存し、起動時に復元します。そのため、再起動の直後から全アカウントの残量が表示されます。リセット時刻を過ぎた窓は、回復済み(残量100%)として扱います。保存するのは、アカウントの識別子とこれらの値だけです。`quota.persist_readings: false` で無効にできます。
