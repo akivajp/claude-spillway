@@ -17,11 +17,16 @@
   --bg: #f6f7f9;
   --card: #ffffff;
   --fg: #1b1f24;
-  --muted: #6a737d;
+  --muted: #66707a;
   --line: #e3e6ea;
   --good: #1a9c52;
   --warn: #c98a00;
   --bad: #d13438;
+  /* 文字に使う濃さ。棒の色のままでは、明るい地の上で薄すぎて読みにくい(コントラスト 4.5 未満)。
+     Darker shades for text: the bar colors are too faint to read on a light background. */
+  --good-text: #11703d;
+  --warn-text: #7d5500;
+  --bad-text: #b8282c;
   --accent: #3b7dd8;
   --track: #e8ebef;
 }
@@ -35,6 +40,9 @@
     --good: #3fbf72;
     --warn: #e0a53a;
     --bad: #f0605f;
+    --good-text: var(--good);
+    --warn-text: var(--warn);
+    --bad-text: #f47f7e;
     --accent: #6ba4f0;
     --track: #2a3037;
   }
@@ -70,9 +78,9 @@ h1 { font-size: 1.05rem; margin: 0; font-weight: 650; letter-spacing: .01em; }
   letter-spacing: .02em;
   border: 1px solid transparent;
 }
-.badge.anthropic { background: color-mix(in srgb, var(--good) 16%, transparent); color: var(--good); border-color: color-mix(in srgb, var(--good) 35%, transparent); }
-.badge.fallback  { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
-.badge.offline   { background: color-mix(in srgb, var(--bad) 15%, transparent);  color: var(--bad);  border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
+.badge.anthropic { background: color-mix(in srgb, var(--good) 16%, transparent); color: var(--good-text); border-color: color-mix(in srgb, var(--good) 35%, transparent); }
+.badge.fallback  { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn-text); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.badge.offline   { background: color-mix(in srgb, var(--bad) 15%, transparent);  color: var(--bad-text);  border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
 .spacer { flex: 1 1 auto; }
 select {
   background: var(--card);
@@ -148,7 +156,7 @@ select {
   border-radius: 1px;
   opacity: .75;
 }
-.good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+.good { color: var(--good-text); } .warn { color: var(--warn-text); } .bad { color: var(--bad-text); }
 .fill.good { background: var(--good); } .fill.warn { background: var(--warn); } .fill.bad { background: var(--bad); }
 /* 未観測の項目は空のトラックだけを見せる。灰色でも満タンに描くと
    「残量100%」に読めてしまうため。
@@ -179,7 +187,7 @@ footer code { font-size: .95em; }
   display: none;
 }
 .banner.show { display: block; }
-.banner.error { background: color-mix(in srgb, var(--bad) 10%, transparent); border-color: color-mix(in srgb, var(--bad) 35%, transparent); color: var(--bad); }
+.banner.error { background: color-mix(in srgb, var(--bad) 10%, transparent); border-color: color-mix(in srgb, var(--bad) 35%, transparent); color: var(--bad-text); }
 .banner.info  { background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--fg); }
 
 /* 狭い画面では、ラベルの nowrap がカードを画面幅より広げてしまうので折り返す。
@@ -222,7 +230,7 @@ footer code { font-size: .95em; }
     Hidden until the first successful poll: a table of labels with no
     values reads as broken rather than as empty.
   -->
-  <div class="grid" id="grid" hidden>
+  <main class="grid" id="grid" hidden>
     <!--
       Anthropicのカードは、Claudeアカウントごとに1枚ずつスクリプトがここへ差し込む
       (Ollamaのカードの前)。アカウントが1つだけなら従来どおり1枚になる。
@@ -246,7 +254,7 @@ footer code { font-size: .95em; }
       </table>
       <div class="note" id="o-estimate-note"></div>
     </section>
-  </div>
+  </main>
 
   <footer id="footer" hidden>
     <span id="f-thresholds"></span><span id="f-policy-part"> ·
