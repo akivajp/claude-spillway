@@ -85,9 +85,9 @@ install_config() {
         read -r key
     fi
     if [ -z "$key" ]; then
-        warn "APIキーが未設定です。フェイルオーバー時のリクエストは失敗します。
+        warn "APIキーが未設定です。残量が少なくなってもOllama Cloudには切り替わりません。
 後で $CONFIG_DIR/env に OLLAMA_API_KEY=... を書いてください。
-No API key set; requests will fail once it fails over. Add OLLAMA_API_KEY=... to that file later."
+No API key set; the proxy will not fail over to Ollama Cloud. Add OLLAMA_API_KEY=... to that file later."
         return
     fi
     printf 'OLLAMA_API_KEY=%s\n' "$key" > "$CONFIG_DIR/env"

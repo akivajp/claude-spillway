@@ -368,7 +368,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "cli.account.reason.most_remaining": {
         "en": "its tightest window has the most left",
-        "ja": "最も逼迫した窓の残量が最も多い",
+        "ja": "残量に最も余裕がある",
     },
     # --- ollama-login -------------------------------------------------------
     # argparse のヘルプ文言は % を %% とエスケープする必要がある(ここでは未使用)。
@@ -636,8 +636,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "ja": "--sync-picker を付けて実行すると、Claude Codeの /model 一覧へ登録できます",
     },
     "cli.warn.no_ollama_key": {
-        "en": "warning: ollama.api_key is not set; requests will fail once we fail over.",
-        "ja": "warning: ollama.api_key が未設定です。フェイルオーバー時のリクエストは失敗します。",
+        "en": "warning: ollama.api_key is not set, so the proxy will not fail over to Ollama Cloud.",
+        "ja": "warning: ollama.api_key が未設定です。残量が少なくなってもOllama Cloudには切り替わりません。",
     },
     # --- monitor TUI -------------------------------------------------------
     "monitor.error.title": {
@@ -688,6 +688,9 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "monitor.col.resets_at": {"en": "resets", "ja": "リセット"},
     "monitor.reset.in": {"en": "in {delta}", "ja": "{delta}後"},
+    "monitor.reset.days": {"en": "{d}d{h}h", "ja": "{d}日{h}時間"},
+    "monitor.reset.hours": {"en": "{h}h{m}m", "ja": "{h}時間{m}分"},
+    "monitor.reset.minutes": {"en": "{m}m", "ja": "{m}分"},
     "monitor.source.headers": {
         "en": "relayed response headers",
         "ja": "中継レスポンスのヘッダー",

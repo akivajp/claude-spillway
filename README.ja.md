@@ -7,7 +7,7 @@
 
 [Claude Code](https://claude.com/claude-code) の利用枠(quota)が残り少なくなったら、自動で[Ollama Cloud](https://ollama.com)に切り替えるプロキシです。
 
-`claude-spillway` は、Claude CodeとAnthropic APIの間で動きます。普段はリクエストをそのままAnthropicへ送り、レスポンスに付いてくるレート制限ヘッダーから残量を読み取ります。残量が少なくなると、`POST /v1/messages` の送り先をOllama Cloudに切り替え、回復したらAnthropicに戻します。見る残量は、Claude Pro/Max/Teamのサブスクリプションなら5時間窓と週次窓の利用率、APIキー課金ならリクエスト数とトークン数です。
+`claude-spillway` は、Claude CodeとAnthropic APIの間で動きます。普段はリクエストをそのままAnthropicへ送り、レスポンスに付いてくるレート制限ヘッダーから残量を読み取ります。残量が少なくなると、`POST /v1/messages` の送り先をOllama Cloudに切り替え、回復したらAnthropicに戻します。見る残量は、Claude Pro/Max/Teamのサブスクリプションなら5時間窓と週次窓の使用率、APIキー課金ならリクエスト数とトークン数です。
 
 ClaudeのサブスクリプションとOllama Cloudの両方を契約している人向けです。作業の途中でAnthropicのレート制限に達しても、Ollamaの枠で作業を続けられるようにするために作りました。
 
@@ -108,7 +108,7 @@ claude-spillway account unfreeze team   # 元に戻す
 - 凍結中のアカウントは、起動ラッパーが選びません。そのアカウントへの固定や `projects` は無視して、次の規則で選びます。`CLAUDE_SPILLWAY_ACCOUNT` で指定した場合はエラーになります。
 - プロキシは凍結中のアカウントのquotaを確認せず、ステータスやダッシュボードにも載せません。稼働中のプロキシは設定ファイルの変更を検知して反映するので、再起動は不要です。
 - 既に開いているセッションはそのまま動きます。凍結しても、そのアカウントの通信は止めません。
-- 最後の1つのアカウントは凍結できません。
+- 凍結していないアカウントが1つだけのとき、そのアカウントは凍結できません。
 
 ### Ollamaに切り替えるのは`/v1/messages`だけ
 
@@ -160,7 +160,7 @@ Ollamaが402を返したリクエストは、Claude Codeにエラーを返さず
 
 ### Ollamaのリセット時刻の予測
 
-設定ページからは、正確なリセット時刻が分かります。リセット時刻の無い形式(以前の `/api/usage`)で読み取ったときだけ、利用率の動きから予測して表示します。利用率が上がったのを検出した時刻を窓の始まりとみなし、そこに窓の長さ(セッション窓は5時間、週次窓は7日)を足した時刻です。実際のリセットはこれより早いことがあるので、`~` を付けて区別します。
+設定ページからは、正確なリセット時刻が分かります。リセット時刻の無い形式(以前の `/api/usage`)で読み取ったときだけ、使用率の動きから予測して表示します。使用率が上がったのを検出した時刻を窓の始まりとみなし、そこに窓の長さ(セッション窓は5時間、週次窓は7日)を足した時刻です。実際のリセットはこれより早いことがあるので、`~` を付けて区別します。
 
 予測は表示だけに使い、送り先の判断には使いません。
 
@@ -280,9 +280,11 @@ uv sync
 
 実際のアカウントを使わずに動作を試すには、同梱のダミーサーバーを使ってください([`scripts/manual_smoketest/`](scripts/manual_smoketest/))。
 
-systemdのユーザーサービスとして常駐させるには、次のスクリプトを実行します。
+systemdのユーザーサービスとして常駐させるには、リポジトリをクローンして、次のスクリプトを実行します。
 
 ```bash
+git clone https://github.com/akivajp/claude-spillway.git
+cd claude-spillway
 ./scripts/install-service.sh
 ```
 
@@ -317,7 +319,7 @@ Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windo
 | `quota.persist_readings` | `true` | 各アカウントで最後に読み取った値を保存し、起動時に復元する |
 | `routing.policy` | `anthropic_first` | `anthropic_first` / `weekly_balance` / `burn_rate_balance` / `most_headroom` |
 | `routing.anthropic_only_models` | `[]` | Ollamaに切り替えないモデル名のパターン(例: `claude-fable-*`) |
-| `routing.anthropic_priority_weight` | `1.1` | 残量を比べるときにAnthropicを優先する度合い |
+| `routing.anthropic_priority_weight` | `1.1` | `burn_rate_balance` と `most_headroom` で、Anthropicを優先する度合い |
 | `routing.ollama_min_remaining_pct` | `5.0` | Ollamaの残量がこの%を下回ったら、Ollamaに切り替えない |
 | `routing.ollama_failure_threshold` | `5` | Ollamaでこの回数続けて失敗したら、Anthropicに戻す |
 | `model_mapping.rules` / `model_mapping.default` | — | Anthropicのモデル名 -> Ollama側のモデル名 |

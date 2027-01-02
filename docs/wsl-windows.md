@@ -227,7 +227,7 @@ claude-spillway monitor
 | Claude Code cannot connect at all | The proxy is down. Check `systemctl --user status claude-spillway`. While `ANTHROPIC_BASE_URL` is set, the proxy is Claude Code's lifeline |
 | Auth errors only after a failover | `OLLAMA_API_KEY` never reached the service. Check `systemctl --user show claude-spillway -p Environment` and the `EnvironmentFile` path |
 | Reachable from WSL but not from Windows | Make sure `%USERPROFILE%\.wslconfig` does not set `localhostForwarding=false`. If it still fails, `wsl --shutdown` and retry |
-| `monitor` keeps showing "waiting" | Expected. The proxy holds no Anthropic credentials and can only read quota from the response headers of real traffic, so nothing shows until one request has gone through |
+| `monitor` keeps showing "waiting" | Expected. The proxy holds no Anthropic credentials of its own — it borrows the one Claude Code sends — so nothing shows until one real request has gone through |
 
 ## Known limitations
 

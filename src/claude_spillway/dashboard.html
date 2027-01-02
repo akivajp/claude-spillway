@@ -323,20 +323,25 @@ function fmtClock(epochSeconds) {
   // A time more than half a day old gets its date too: a reading restored
   // after a restart may be from an earlier day, and the time alone would
   // pass for today's.
-  if (Date.now() / 1000 - epochSeconds > 12 * 3600) {
+  // 半日より先の時刻(週次窓のリセットなど)も、今日か明日のことに読めないよう日付を付ける。
+  // The same goes for a time more than half a day ahead, such as a weekly reset.
+  if (Math.abs(Date.now() / 1000 - epochSeconds) > 12 * 3600) {
     return moment.toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
   }
   return moment.toLocaleTimeString();
 }
 
-/** 残り時間を "1h05m" / "12m" の形にする。過ぎていれば空文字。
- *  Render a countdown as "1h05m" / "12m"; empty once the moment has passed. */
+/** 残り時間を "3d4h" / "1h05m" / "12m" の形にする(表記は言語ごと)。過ぎていれば空文字。
+ *  Render a countdown as "3d4h" / "1h05m" / "12m", worded per language; empty
+ *  once the moment has passed. */
 function fmtDelta(epochSeconds) {
   const left = Math.floor(epochSeconds - Date.now() / 1000);
   if (left <= 0) return "";
   const minutes = Math.floor(left / 60);
   const h = Math.floor(minutes / 60), m = minutes % 60;
-  return h ? `${h}h${String(m).padStart(2, "0")}m` : `${m}m`;
+  if (h >= 24) return L.reset_days.replace("{d}", Math.floor(h / 24)).replace("{h}", h % 24);
+  if (h) return L.reset_hours.replace("{h}", h).replace("{m}", String(m).padStart(2, "0"));
+  return L.reset_minutes.replace("{m}", m);
 }
 
 /** リセット時刻を「時刻 (あとN)」で表す。estimated の場合は ~ を前置し、

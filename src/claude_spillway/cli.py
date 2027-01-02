@@ -7,6 +7,7 @@ import fnmatch
 import json
 import logging
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from rich.console import Console
@@ -31,6 +32,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         prog="claude-spillway",
         description=t("cli.description"),
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('claude-spillway')}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     serve = subparsers.add_parser("serve", help=t("cli.serve.help"))

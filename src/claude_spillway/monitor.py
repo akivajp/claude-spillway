@@ -65,14 +65,23 @@ def _fmt_reset(ts: float | None) -> str:
     """
     if ts is None:
         return "-"
-    clock = datetime.fromtimestamp(ts, tz=UTC).astimezone().strftime("%H:%M")
     remaining = int(ts - datetime.now(tz=UTC).timestamp())
+    # 半日より先(週次窓など)は、今日か明日のことに読めないよう日付も付ける。
+    # More than half a day ahead (a weekly window), the date goes with it, so
+    # that it does not read as today or tomorrow.
+    form = "%m-%d %H:%M" if remaining > 12 * 3600 else "%H:%M"
+    clock = datetime.fromtimestamp(ts, tz=UTC).astimezone().strftime(form)
     if remaining <= 0:
         # 既に過ぎている(次のリクエストで新しい値が入る)。
         # Already past; the next reading will carry a fresh value.
         return clock
     hours, minutes = divmod(remaining // 60, 60)
-    delta = f"{hours}h{minutes:02d}m" if hours else f"{minutes}m"
+    if hours >= 24:
+        delta = t("monitor.reset.days", d=hours // 24, h=hours % 24)
+    elif hours:
+        delta = t("monitor.reset.hours", h=hours, m=f"{minutes:02d}")
+    else:
+        delta = t("monitor.reset.minutes", m=minutes)
     return f"{clock} ({t('monitor.reset.in', delta=delta)})"
 
 

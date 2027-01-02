@@ -17,7 +17,7 @@ anthropic:
   # Whatever auth header Claude Code sends (x-api-key or an OAuth bearer
   # token) is forwarded as-is, so no Anthropic credential belongs here.
   # Claude Codeが送ってくる認証ヘッダー(x-api-key または OAuthのBearerトークン)を
-  # そのまま横流しするだけなので、ここにAnthropicの資格情報を書く必要はありません。
+  # そのまま中継するだけなので、ここにAnthropicの認証情報を書く必要はありません。
   base_url: https://api.anthropic.com
 
 ollama:
@@ -93,7 +93,7 @@ routing:
   # どちらも逼迫していない状況でのバックエンドの選び方。
   #   anthropic_first   : Anthropicが逼迫するまで使い続ける(デフォルト)
   #   weekly_balance    : 短い窓が両方とも余裕のある間は、週次窓の残量が多い方を優先
-  #   burn_rate_balance : 窓の残り時間に対してどちらが長く捌けるかを比較し、
+  #   burn_rate_balance : 窓の残り時間に対してどちらが長くもつかを比較し、
   #                       リセットまでに使い切りそうな側を避ける安全弁として使う
   #   most_headroom     : 双方を「最も逼迫した窓」(観測できている窓のうち残量が最小の
   #                       もの)で比べ、余裕のある側を優先する
@@ -127,8 +127,8 @@ routing:
   # burn_rate_balance: how much to favour Anthropic when comparing the two
   # sides' ability to serve until their windows reset. 1.0 is neutral; 1.1
   # means Anthropic needs to be ~9% worse before traffic moves off it.
-  # burn_rate_balance: 窓のリセットまでにどちらが長く捌けるかを比較する際の
-  # Anthropic側の優先度。1.0なら同等扱い。1.1ならAnthropicが約9%劣るまで
+  # burn_rate_balance と most_headroom で、残量を比べるときにAnthropicを優先する度合い。
+  # 1.0なら同等扱い。1.1ならAnthropicが約9%劣るまで
   # トラフィックを移さない。
   anthropic_priority_weight: 1.1
 
@@ -137,7 +137,7 @@ routing:
   # if its 5h window still has room to serve, and leave Ollama alone for a while.
   # 逆フェイルオーバー: Ollama Cloudは特定モデルへのアクセス集中時に遅延・失敗する
   # ことがあるため、連続でこの回数失敗したらAnthropicへ戻す。ただしAnthropicの
-  # 5時間窓に捌けるだけの残量がある場合に限り、戻した後は一定時間Ollamaを使わない。
+  # 5時間窓に、応答を続けられるだけの残量がある場合に限り、戻した後は一定時間Ollamaを使わない。
   ollama_failure_threshold: 5
   reverse_failover_min_5h_pct: 10.0
   reverse_failover_cooldown_seconds: 300.0
@@ -156,7 +156,8 @@ routing:
 # 直接送ることで /model から選べるようになり、Anthropicのquotaに余裕がある間も
 # 使い続けられる。
 direct_models:
-  # Route by model name regardless of quota. false で従来どおりquotaのみで判断。
+  # Route by model name regardless of quota; false leaves the choice to the quota alone.
+  # 残量に関係なく、モデル名で送り先を決める。false にすると残量だけで決める。
   enabled: true
   # Learn the names from Ollama Cloud's own listing (GET /api/tags). That read
   # is not counted as a request, the same way the usage endpoint is not.
@@ -174,7 +175,7 @@ direct_models:
   # beats none. Ollama is never asked: its shim is unstable for this endpoint.
   # Set to "" to relay the request untouched.
   # Claude Codeは選択中のモデル名でAnthropicにトークン数を問い合わせるが、
-  # Anthropicは知らない名前に404を返し、コンテキスト残量の表示が盲目になる。
+  # Anthropicは知らない名前に404を返すため、コンテキストの残量を表示できなくなる。
   # 直結対象のモデルでは、モデル名をこの値に差し替えて中継する(別トークナイザに
   # よる概算でも、何も得られないよりはよい)。Ollamaへは投げない(互換シムが
   # このエンドポイントで不安定なため)。"" にすると書き換えずそのまま中継する。
@@ -200,7 +201,7 @@ direct_models:
     # REQUIRED in practice: without it Claude Code does not offer a row at all
     # for a model the running version has no catalog entry for.
     # これらの行に対してClaude Codeが流用する、クライアント側の扱い
-    # (プロンプトプロファイル、能力、effort既定値)の元となるAnthropicモデル。
+    # (プロンプトの設定、対応機能、エフォートの既定値)の元となるAnthropicモデル。
     # 実質必須。これが無いと、動作中のバージョンがカタログを持たないモデルの行は
     # そもそもピッカーに出てこない。
     behaves_as: claude-sonnet-5
@@ -215,7 +216,7 @@ direct_models:
     # true にすると /model から組み込みのClaudeモデルが消える。通常は不要。
     replace_built_in_options: false
     # fnmatch patterns over the names Ollama lists. Empty include = all.
-    # `models --sync-picker --pick` (interactive) and `models --include/-exclude`
+    # `models --sync-picker --pick` (interactive) and `models --include/--exclude`
     # (repeatable or comma-separated) override these without editing this file.
     # Ollamaが返す名前に対する fnmatch パターン。include が空なら全件。
     # `models --sync-picker --pick`(対話選択)や `models --include/--exclude`
@@ -230,8 +231,9 @@ direct_models:
     # e.g. glm-5.3-flash serves 1M.
     # 行にClaude Codeの [1m] 印を付ける fnmatch パターン。behaves_as から推定される
     # 200kではなく、1Mトークンのコンテキストとして管理させる。印はOllamaへ送出する
-    # 直前にプロキシが取り除く。既定は空。一覧からは得られない窓長を主張するもので
-    # あり、実際には無い窓長を主張するとClaude Codeが圧縮せずに詰め込んでしまう。
+    # 直前にプロキシが取り除く。既定は空。コンテキスト長はOllamaの一覧からは
+    # 分からないので、自分で確認したモデルだけを書く。実際より長く指定すると、
+    # Claude Codeが会話を圧縮せず、上限を超えて送ってしまう。
     # 例: glm-5.3-flash は1M。
     extended_context: []
       # - "glm-5.3-flash"

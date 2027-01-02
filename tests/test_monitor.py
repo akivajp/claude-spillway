@@ -12,7 +12,7 @@ import pytest
 from rich.console import Console
 
 from claude_spillway import i18n
-from claude_spillway.monitor import _build_renderable
+from claude_spillway.monitor import _build_renderable, _fmt_reset
 
 
 @pytest.fixture(autouse=True)
@@ -189,3 +189,25 @@ def test_unavailable_ollama_is_left_out(language: str, expected: str) -> None:
     # Ollamaの表にしか出ない行が無いこと / no row that only the Ollama table has
     assert i18n.t("monitor.row.relayed") not in text
     assert "recovery" not in text
+
+
+@pytest.mark.parametrize(
+    ("language", "ahead", "expected"),
+    [
+        ("en", 77 * 3600 + 30, "(in 3d5h)"),
+        ("ja", 77 * 3600 + 30, "(3日5時間後)"),
+        ("ja", 3 * 3600 + 5 * 60 + 30, "(3時間05分後)"),
+        ("ja", 46 * 60 + 30, "(46分後)"),
+    ],
+)
+def test_reset_countdown_follows_the_language(language: str, ahead: int, expected: str) -> None:
+    i18n.set_language(language)
+    assert _fmt_reset(time.time() + ahead).endswith(expected)
+
+
+def test_a_reset_days_ahead_carries_its_date() -> None:
+    """A weekly reset must not read as today. / 週次のリセットが今日のことに読めないようにする。"""
+    i18n.set_language("en")
+    ts = time.time() + 77 * 3600
+    assert _fmt_reset(ts).startswith(time.strftime("%m-%d %H:%M", time.localtime(ts)))
+    assert "-" not in _fmt_reset(time.time() + 3600)

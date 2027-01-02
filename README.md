@@ -337,8 +337,8 @@ it on the next launch.
 
 Each row carries `behavesAs` (default `claude-sonnet-5`), which is not optional
 in practice — Claude Code does not offer a row at all for a model its release
-has no catalog entry for, and without it you get a warning on every launch and a
-context window assumed to be 200k. If a model serves more, list it under
+has no catalog entry for, and without it you get a warning on every launch. The
+context window is assumed to be 200k; if a model serves more, list it under
 `picker.extended_context` and the row is written as `…:cloud[1m]`; the proxy
 strips the marker again before the request leaves for Ollama.
 
@@ -434,9 +434,11 @@ fake upstream servers — see
 [`scripts/manual_smoketest/`](https://github.com/akivajp/claude-spillway/tree/main/scripts/manual_smoketest).
 
 To keep it running in the background instead of starting it by hand, install it
-as a systemd user service — one script does the whole thing:
+as a systemd user service — one script in the repository does the whole thing:
 
 ```bash
+git clone https://github.com/akivajp/claude-spillway.git
+cd claude-spillway
 ./scripts/install-service.sh
 ```
 
@@ -475,7 +477,7 @@ If neither exists, claude-spillway starts on its built-in defaults. Key fields:
 | `quota.persist_readings` | `true` | Keep each account's last reading on disk and restore it at startup |
 | `routing.policy` | `anthropic_first` | `anthropic_first`, `weekly_balance`, `burn_rate_balance` or `most_headroom` |
 | `routing.anthropic_only_models` | `[]` | Model name patterns failover never sends to Ollama (e.g. `claude-fable-*`) |
-| `routing.anthropic_priority_weight` | `1.1` | burn_rate_balance: how much to favour Anthropic |
+| `routing.anthropic_priority_weight` | `1.1` | `burn_rate_balance` and `most_headroom`: how much to favour Anthropic |
 | `routing.ollama_min_remaining_pct` | `5.0` | Never fail over once Ollama is this low |
 | `routing.ollama_failure_threshold` | `5` | Consecutive Ollama failures that send traffic back |
 | `model_mapping.rules` / `model_mapping.default` | — | Anthropic model name -> Ollama model name |

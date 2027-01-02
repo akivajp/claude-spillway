@@ -192,6 +192,6 @@ claude-spillway monitor
 
 ## 既知の制約
 
-- **`wsl --shutdown` を実行するとプロキシも停止します。** 次にWSLが起動した時点でsystemdが再起動します。
+- **`wsl --shutdown` を実行するとプロキシも停止します。** 次にWSLが起動すると、systemdがプロキシを起動し直します。
 - **常駐プロセスがあるとWSLのVMは終了しなくなります。** プロキシ自体は40MB程度なので実害はありませんが、メモリを完全に解放したい場合は `systemctl --user stop claude-spillway` してから `wsl --shutdown` してください。
 - ユーザーサービスは既定では最初のログインセッション開始時に起動します。ログインなしでディストロ起動時から常駐させたい場合は `sudo loginctl enable-linger $USER` を実行してください（VSCode Remote-WSLで使う分には不要です）。
