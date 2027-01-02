@@ -42,6 +42,7 @@ from .config import (
     replace_file_keeping_backup,
     resolve_config_path,
 )
+from .i18n import t
 from .login import user_data_dir
 
 #: Names the account for one session, overriding every other rule.
@@ -1073,36 +1074,6 @@ def fetch_status(settings: Settings, timeout: float = _STATUS_TIMEOUT_SECONDS) -
 # 起動ラッパー / the launcher
 # ----------------------------------------------------------------------
 
-_USAGE = """\
-usage: claude-spillway-launch COMMAND [ARGS...]
-
-Start Claude Code under the Claude account chosen from the `accounts` section
-of the claude-spillway config, by setting CLAUDE_CONFIG_DIR and then running
-COMMAND with ARGS unchanged.
-
-  Terminal : alias claude='claude-spillway-launch claude'
-  VS Code  : set "claudeCode.claudeProcessWrapper" to this command's full path
-
-The account is chosen in this order:
-  1. the CLAUDE_SPILLWAY_ACCOUNT environment variable (this session only)
-  2. a pin made with `claude-spillway account pin`
-  3. a `projects` entry in the config
-  4. the account with the most quota left
-Accounts frozen with `claude-spillway account freeze` are never chosen.
-An existing CLAUDE_CONFIG_DIR is respected. Without an `accounts` section
-nothing is changed. When the chosen profile is signed in, CLAUDE_CODE_OAUTH_TOKEN,
-ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY are left out of the launch: they
-would otherwise override the profile's sign-in. See `claude-spillway account list` for the current choice.
-
-options:
-  -h, --help  show this help message and exit
-
-claude-spillwayの設定の `accounts` から選んだClaudeアカウントでClaude Codeを
-起動します。CLAUDE_CONFIG_DIR を設定したうえで、COMMAND と ARGS をそのまま実行します。
-選ぶ順は、1. 環境変数 CLAUDE_SPILLWAY_ACCOUNT、2. `claude-spillway account pin`
-による固定、3. 設定の `projects`、4. 残量の最も多いアカウント、です。
-"""
-
 
 def _log_decision(message: str) -> None:
     """Append one line about a launch to the log file. Never raises.
@@ -1215,7 +1186,7 @@ def launch_main(argv: list[str] | None = None) -> None:
     """
     command = list(sys.argv[1:] if argv is None else argv)
     if not command or command[0] in ("-h", "--help"):
-        print(_USAGE, end="")
+        print(t("launch.usage"), end="")
         sys.exit(0 if command else 2)
 
     directory = Path.cwd()

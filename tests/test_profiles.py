@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from claude_spillway import profiles
+from claude_spillway import i18n, profiles
 from claude_spillway.backends import ProxyBackends
 from claude_spillway.config import AccountProfile, AccountsConfig, Settings
 from claude_spillway.profiles import (
@@ -304,6 +304,20 @@ def test_launcher_runs_the_command_with_the_chosen_config_dir(
     # 判断はログに1行残る / the decision is logged
     log = (profiles.user_data_dir() / profiles.LAUNCH_LOG_FILE_NAME).read_text(encoding="utf-8")
     assert "account=team reason=env" in log
+
+
+@pytest.mark.parametrize(("language", "text"), [("en", "The account is chosen in this order"), ("ja", "アカウントは、次の順に選びます")])
+def test_launcher_help_follows_the_display_language(
+    language: str, text: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--help`` shows one language only. / ``--help`` は表示言語の文だけを出す。"""
+    monkeypatch.setattr(i18n, "_language", language)
+    with pytest.raises(SystemExit) as stopped:
+        profiles.launch_main(["--help"])
+    assert stopped.value.code == 0
+    shown = capsys.readouterr().out
+    assert text in shown
+    assert ("起動します" in shown) == (language == "ja")
 
 
 def test_launcher_changes_nothing_without_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

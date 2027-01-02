@@ -307,6 +307,58 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Pins are kept in {path}, not in the config file; `claude-spillway account list` shows them.",
         "ja": "固定は設定ファイルではなく {path} に保存されます。`claude-spillway account list` で確認できます。",
     },
+    # claude-spillway-launch --help
+    "launch.usage": {
+        "en": """\
+usage: claude-spillway-launch COMMAND [ARGS...]
+
+Start Claude Code under the Claude account chosen from the `accounts` section
+of the claude-spillway config, by setting CLAUDE_CONFIG_DIR and then running
+COMMAND with ARGS unchanged.
+
+  Terminal : alias claude='claude-spillway-launch claude'
+  VS Code  : set "claudeCode.claudeProcessWrapper" to this command's full path
+
+The account is chosen in this order:
+  1. the CLAUDE_SPILLWAY_ACCOUNT environment variable (this session only)
+  2. a pin made with `claude-spillway account pin`
+  3. a `projects` entry in the config
+  4. the account with the most quota left
+Accounts frozen with `claude-spillway account freeze` are never chosen.
+An existing CLAUDE_CONFIG_DIR is respected. Without an `accounts` section
+nothing is changed. When the chosen profile is signed in, CLAUDE_CODE_OAUTH_TOKEN,
+ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY are left out of the launch: they
+would otherwise override the profile's sign-in.
+See `claude-spillway account list` for the current choice.
+
+options:
+  -h, --help  show this help message and exit
+""",
+        "ja": """\
+usage: claude-spillway-launch COMMAND [ARGS...]
+
+claude-spillway の設定の `accounts` から選んだ Claude アカウントで、Claude Code を
+起動します。CLAUDE_CONFIG_DIR を設定してから、COMMAND と ARGS をそのまま実行します。
+
+  ターミナル: alias claude='claude-spillway-launch claude'
+  VS Code   : 設定の "claudeCode.claudeProcessWrapper" に、このコマンドのフルパスを書く
+
+アカウントは、次の順に選びます:
+  1. 環境変数 CLAUDE_SPILLWAY_ACCOUNT（このセッションだけ）
+  2. `claude-spillway account pin` による固定
+  3. 設定の `projects` の指定
+  4. 残量が最も多いアカウント
+`claude-spillway account freeze` で凍結したアカウントは選びません。
+CLAUDE_CONFIG_DIR が既に設定されていれば、そのまま使います。設定に `accounts` が
+無ければ、何も変えません。選んだプロファイルがサインイン済みなら、
+CLAUDE_CODE_OAUTH_TOKEN・ANTHROPIC_AUTH_TOKEN・ANTHROPIC_API_KEY は外して起動します
+（残すと、プロファイルのサインインより優先されるため）。
+今どのアカウントが選ばれるかは、`claude-spillway account list` で確認できます。
+
+options:
+  -h, --help  この説明を表示して終わる
+""",
+    },
     "cli.account.pin_mark": {"en": "pinned", "ja": "固定"},
     "cli.account.pin_once": {"en": "pinned, next session only", "ja": "固定・次の1回のみ"},
     "cli.account.pin_orphan": {
