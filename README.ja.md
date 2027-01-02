@@ -34,7 +34,7 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
 - Anthropicのレスポンスには、レート制限ヘッダー(サブスクリプションなら`anthropic-ratelimit-unified-5h-utilization`/`anthropic-ratelimit-unified-7d-utilization`、APIキー課金なら`anthropic-ratelimit-{requests,tokens}-{limit,remaining}`)が付いています。claude-spillwayはこれを読み取るので、残量を知るために追加のAPI呼び出しをする必要がありません。
 - 5時間窓と週次窓(APIキー課金ならリクエスト数とトークン数)のうち、少ないほうの残量が`fallback_threshold_pct`(デフォルト10%)を下回ると、それ以降の`POST /v1/messages`をOllama Cloudへ送ります。モデル名は`model_mapping`の設定に従って書き換えます。
 - Anthropicの認証情報を設定する必要はありません。Claude Codeが送ってくる`Authorization`/`x-api-key`ヘッダーを、そのままAnthropicへ渡します。Ollama Cloudについては、設定ファイルにAPIキーが必要です(Ollamaの互換エンドポイントは`x-api-key`を受け付けないため、プロキシが`Authorization: Bearer`で付けます。[ollama/ollama#16922](https://github.com/ollama/ollama/issues/16922))。
-- このAPIキーはプロキシが付けるため、ブラウザが別のWebページのために送ったリクエスト(`Origin`ヘッダーが異なるもの)は403で断ります。
+- このAPIキーはプロキシが付けるため、ブラウザが別のWebページのために送ったリクエスト(`Origin`ヘッダーが異なるもの)は403で断ります。知らないドメイン名で届いた、ダッシュボードへのアクセスやブラウザからのリクエストも同じく断ります。Webサイトが自分のドメイン名の向き先をあなたの機械に変えられるためです(DNSリバインディング)。独自のドメイン名を持つリバースプロキシ経由でダッシュボードを開く場合や、その名前を`monitor --host`に指定する場合は、その名前を`listen.allowed_hosts`に書いてください。IPアドレス、ドットの無い名前、ローカルな名前(`*.local`・`*.lan`・`*.internal`など)、`*.ts.net`は書かなくても使えます。Claude Codeはどの名前でも接続できます。
 - 残量は、定期的にOAuthの使用量エンドポイント(Claude Codeの`/usage`が使っているもの)からも読み取ります。**quotaは消費しません**。各窓のリセット時刻も分かります。残量が`recovery_threshold_pct`(デフォルト20%)を上回ると、送り先をAnthropicに戻します。切り替えと復帰を短い間隔で繰り返さないように、復帰の閾値は切り替えの閾値より高くしてあります。
 - 使用量エンドポイントは公開APIではなく、OAuthでしか使えません。使えないときは、中継したレスポンスのヘッダーから残量を読みます。Ollamaに切り替わっていてAnthropicのレスポンスが無い間だけは、小さな`/v1/messages`リクエストを送って確認します(quotaをわずかに消費します)。
 
@@ -306,6 +306,8 @@ Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windo
 | 項目 | デフォルト | 説明 |
 |---|---|---|
 | `listen.host` / `listen.port` | `127.0.0.1` / `8787` | 待ち受けるアドレスとポート |
+| `listen.allowed_hosts` | `[]` | ダッシュボードと`monitor --host`で使えるドメイン名(リバースプロキシの名前など) |
+| `listen.allowed_networks` | `[]` | 接続を受け入れる相手。`loopback`・`tailscale`・CIDRで指定する。空ならすべて受け入れる([ほかの機器から使う](#ほかの機器から使う)) |
 | `anthropic.base_url` | `https://api.anthropic.com` | Anthropic APIのエンドポイント |
 | `ollama.base_url` | `https://ollama.com` | Ollama Cloudのエンドポイント |
 | `ollama.api_key` | — | Ollama CloudのAPIキー(`${ENV_VAR}` の形で環境変数を参照できる) |
@@ -337,6 +339,30 @@ Windows + WSL2環境で使う場合は、[docs/wsl-windows.ja.md](docs/wsl-windo
 | `accounts.consider_fable` | `true` | アカウントの余裕にFableだけの週次枠を含める |
 
 `claude-spillway serve`のCLIオプション(`--host`, `--port`, `--fallback-threshold-pct`, `--recovery-threshold-pct`, `--log-level`)は設定ファイルより優先されます。詳細は`claude-spillway --help` / `claude-spillway serve --help` / `claude-spillway models --help` / `claude-spillway monitor --help` / `claude-spillway account --help`を実行してください。
+
+### ほかの機器から使う
+
+既定では、同じ機械からしか接続できません。ほかの機器からも使うには、`listen.host`を`0.0.0.0`にします。**このプロキシには認証が無いため、そのままでは同じLANの誰でも使えます。** Ollama CloudのAPIキーはプロキシが付けるので、他人にOllamaの枠を使われるおそれもあります。`listen.allowed_networks`で相手を絞ってください:
+
+```yaml
+listen:
+  host: 0.0.0.0
+  port: 8787
+  allowed_networks:
+    - loopback          # この機械自身 (127.0.0.1 など)
+    - tailscale         # Tailscale経由
+    # - 192.168.1.0/24  # LANからも使う場合
+```
+
+範囲の外からの接続は、中継・ダッシュボード・状態のAPIのどれも403で断ります。`loopback`を外すと、この機械のClaude Codeが`127.0.0.1`に接続しても断られるので、起動時に警告を表示します。
+
+[Tailscale](https://tailscale.com/)でつないだ機器からは、`http://100.x.y.z:8787`、`http://ホスト名:8787`、`http://ホスト名.tailnet名.ts.net:8787`のどれでも使えます。`allowed_hosts`への追加は不要です。自分のドメイン名など、ほかの名前でダッシュボードを開く場合だけ、その名前を`allowed_hosts`に足してください。
+
+`tailscale`を指定するときは、次の点に注意してください:
+
+- tailnetにつながる機器は、共有された機器も含めてすべて、認証なしで使えます。範囲はTailscaleのACLで絞ってください。
+- この機械から自分の`100.x.y.z`への接続は、`tailscale`ではなく`loopback`として扱います。`tailscale serve`・Funnel・この機械のリバースプロキシを経由した接続も同じで、`loopback`を許可していると、その先にいる相手も通ります。**Funnelはインターネット全体に公開する機能なので、このプロキシには使わないでください。**
+- Tailscaleのアドレスかどうかは、Linuxではネットワークインターフェースで、それ以外では`tailscale ip`コマンドで確認します。相手への応答がTailscaleを通ることも確認し、`100.x.y.z`を名乗るLANの機器は断ります。確認できないときも断り、理由をプロキシのログに書きます。Linux以外では、プロキシから`tailscale`コマンドを実行できるようにしておいてください。
 
 ### 表示言語
 

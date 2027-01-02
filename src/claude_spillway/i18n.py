@@ -639,6 +639,22 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "warning: ollama.api_key is not set, so the proxy will not fail over to Ollama Cloud.",
         "ja": "warning: ollama.api_key が未設定です。残量が少なくなってもOllama Cloudには切り替わりません。",
     },
+    "cli.warn.no_loopback": {
+        "en": (
+            "warning: listen.allowed_networks does not include loopback, so Claude Code and "
+            "claude-spillway commands on this machine are refused at {address}. "
+            'Add "loopback" unless that is what you want.'
+        ),
+        "ja": (
+            "warning: listen.allowed_networks に loopback が含まれていません。この機械のClaude Codeや"
+            "claude-spillwayのコマンドが {address} に接続しても断られます。"
+            '意図したものでなければ "loopback" を追加してください。'
+        ),
+    },
+    "cli.error.config_invalid": {
+        "en": "error: the config has a mistake ({path})",
+        "ja": "error: 設定に誤りがあります ({path})",
+    },
     # --- monitor TUI -------------------------------------------------------
     "monitor.error.title": {
         "en": "Connection error",
@@ -647,6 +663,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "monitor.error.body": {
         "en": "cannot connect to {url}: {error}",
         "ja": "{url} に接続できません: {error}",
+    },
+    "monitor.error.refused": {
+        "en": "{url} refused the request: {message}",
+        "ja": "{url} に断られました: {message}",
     },
     "monitor.waiting.title": {
         "en": "Waiting",

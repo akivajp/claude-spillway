@@ -247,6 +247,73 @@ async def test_requests_not_from_another_web_page_pass(settings: Settings, origi
     assert reply.status_code == 200
 
 
+# DNSリバインディング: 攻撃者のドメイン名がプロキシを指すと、OriginはHostと一致する。
+# DNS rebinding: once the attacker's name points at the proxy, Origin matches Host.
+_REBOUND = {"host": "evil.example:8787", "origin": "http://evil.example:8787"}
+
+
+@pytest.mark.parametrize("model", ["glm-test", "claude-sonnet-5"])
+async def test_a_rebound_domain_name_cannot_spend_quota_or_read_the_status(
+    settings: Settings, model: str
+) -> None:
+    reached: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        reached.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    client, _, _ = _client(settings, upstream, upstream)
+    async with client:
+        replies = [await client.post("/v1/messages", json={"model": model}, headers=_REBOUND)]
+        # 同じオリジンのGETには Origin が付かない / a same-origin GET has no Origin
+        for path in ("/_spillway/status", "/_spillway/", "/_spillway"):
+            replies.append(await client.get(path, headers={"host": _REBOUND["host"]}))
+    assert reached == []
+    for reply in replies:
+        assert reply.status_code == 403
+        assert reply.json()["error"]["type"] == "permission_error"
+        assert "listen.allowed_hosts" in reply.json()["error"]["message"]
+
+
+async def test_claude_code_can_connect_under_any_name(settings: Settings) -> None:
+    client, _, _ = _client(settings, lambda _: httpx.Response(200, json={}))
+    async with client:
+        reply = await client.post(
+            "/v1/messages", json={"model": "claude-sonnet-5"}, headers={"host": "spillway.example.com"}
+        )
+    assert reply.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "host, status",
+    [
+        ("127.0.0.1:8787", 200),
+        ("[::1]:8787", 200),
+        ("LOCALHOST.:8787", 200),
+        ("nas", 200),
+        ("NAS.local", 200),
+        ("host.docker.internal:8787", 200),
+        ("nas.tail1234.ts.net", 200),
+        ("", 200),
+        ("Spillway.example.com.:443", 200),
+        ("listen.example.com", 200),
+        ("other.example.com", 403),
+        ("127.0.0.1.evil.example", 403),
+        ("evil-ts.net", 403),
+        ("evil.example#.local", 403),
+        ("[::1", 403),
+    ],
+)
+async def test_which_host_names_open_the_dashboard(settings: Settings, host: str, status: int) -> None:
+    settings.listen.host = "listen.example.com"
+    settings.listen.allowed_hosts = ["spillway.example.com:8787"]
+    client, _, _ = _client(settings, lambda _: httpx.Response(200))
+    async with client:
+        # X-Forwarded-Host は根拠にしない / X-Forwarded-Host counts for nothing
+        reply = await client.get("/_spillway/", headers={"host": host, "x-forwarded-host": "localhost"})
+    assert reply.status_code == status
+
+
 @pytest.mark.parametrize(
     "error, status, words",
     [

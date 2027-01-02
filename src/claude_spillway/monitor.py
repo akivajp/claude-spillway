@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 import httpx
 from rich.console import Console, Group
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -231,7 +232,7 @@ def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | Non
     if error is not None:
         return Group(
             header,
-            Panel(f"[red]{error}[/red]", title=t("monitor.error.title"), border_style="red"),
+            Panel(f"[red]{escape(error)}[/red]", title=t("monitor.error.title"), border_style="red"),
         )
 
     anthropic = data.get("anthropic", {})
@@ -359,6 +360,23 @@ def _build_renderable(data: dict, url: str, dashboard_url: str, error: str | Non
     return Group(header, *tables, ollama_table, footer)
 
 
+def _describe_error(url: str, exc: httpx.HTTPError) -> str:
+    """Say why the status could not be read, in the proxy's own words when it refused.
+
+    A 403 from the proxy names the setting to change; httpx only gives the code.
+
+    状態を取得できなかった理由。プロキシに断られたときは、プロキシの説明を示す。
+    プロキシの403には変えるべき設定が書いてあるが、httpxの例外には状態コードしか無い。
+    """
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 403:
+        try:
+            return t("monitor.error.refused", url=url, message=exc.response.json()["error"]["message"])
+        except (ValueError, KeyError, TypeError):
+            # このプロキシの応答ではない / not a reply of this proxy
+            pass
+    return t("monitor.error.body", url=url, error=exc)
+
+
 def run_monitor(host: str, port: int, interval: float) -> None:
     """Poll a running claude-spillway on the given host/port and render its state.
 
@@ -394,7 +412,7 @@ def run_monitor(host: str, port: int, interval: float) -> None:
                     resp.raise_for_status()
                     data = resp.json()
                 except httpx.HTTPError as exc:
-                    error = t("monitor.error.body", url=url, error=exc)
+                    error = _describe_error(url, exc)
                 # uptime_seconds は取得のたびに増えるため指紋から除外する。
                 # これが含まれると毎回「変化あり」扱いになり、比較が無意味になる。
                 # uptime_seconds grows on every poll, so it is excluded from the

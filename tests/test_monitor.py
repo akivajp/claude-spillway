@@ -8,11 +8,12 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 
+import httpx
 import pytest
 from rich.console import Console
 
 from claude_spillway import i18n
-from claude_spillway.monitor import _build_renderable, _fmt_reset
+from claude_spillway.monitor import _build_renderable, _describe_error, _fmt_reset
 
 
 @pytest.fixture(autouse=True)
@@ -211,3 +212,21 @@ def test_a_reset_days_ahead_carries_its_date() -> None:
     ts = time.time() + 77 * 3600
     assert _fmt_reset(ts).startswith(time.strftime("%m-%d %H:%M", time.localtime(ts)))
     assert "-" not in _fmt_reset(time.time() + 3600)
+
+
+@pytest.mark.parametrize(
+    "status, reply, expected",
+    [
+        (403, {"json": {"error": {"message": "add it to listen.allowed_hosts"}}}, "listen.allowed_hosts"),
+        # プロキシ以外の403と、ほかの状態コード / a 403 from something else, and other codes
+        (403, {"text": "<html>"}, "cannot connect"),
+        (403, {"json": ["no"]}, "cannot connect"),
+        (502, {"json": {"error": {"message": "nope"}}}, "cannot connect"),
+    ],
+)
+def test_a_refusal_is_shown_in_the_proxys_own_words(status: int, reply: dict, expected: str) -> None:
+    i18n.set_language("en")
+    response = httpx.Response(status, request=httpx.Request("GET", _STATUS_URL), **reply)
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        response.raise_for_status()
+    assert expected in _render_to_text({}, error=_describe_error(_STATUS_URL, raised.value))

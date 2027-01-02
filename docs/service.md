@@ -120,7 +120,9 @@ $EDITOR ~/.config/claude-spillway/config.yaml
 systemctl --user restart claude-spillway
 ```
 
-Every field is documented in [config.example.yaml](../config.example.yaml).
+Every field is documented in [config.example.yaml](../config.example.yaml). To
+use the proxy from other machines over Tailscale or the LAN, see
+[Using it from other machines](../README.md#using-it-from-other-machines).
 
 ### Sharing it across machines
 

@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .networks import parse_allowed_network
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -116,6 +118,37 @@ def _expand_env_vars(value: Any) -> Any:
 class ListenConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8787
+    #: Domain names a browser may open the proxy under, besides IP addresses,
+    #: local names and ``host``. See ``_is_trusted_host`` in proxy_app.
+    #: IPアドレス・ローカルな名前・``host`` のほかに、ブラウザからプロキシを開くのに
+    #: 使えるドメイン名。proxy_app の ``_is_trusted_host`` を参照。
+    allowed_hosts: list[str] = Field(default_factory=list)
+    #: Machines that may connect: "loopback", "tailscale" or CIDR ranges. Empty
+    #: lets everyone in who can reach the port. See networks.py.
+    #: 接続してよい相手。"loopback"・"tailscale"・CIDRで書く。空なら、ポートに届く
+    #: 相手をすべて受け入れる。networks.py を参照。
+    allowed_networks: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _check_allowed_hosts(cls, entries: list[str]) -> list[str]:
+        """Reject entries no ``Host`` header can match, such as URLs and wildcards.
+
+        URLやワイルドカードなど、``Host`` ヘッダーと一致しえない項目を断る。
+        """
+        for entry in entries:
+            if not entry.strip() or any(char in entry for char in "/?#@\\* "):
+                raise ValueError(
+                    f"{entry!r} is not a domain name; write just the name, such as spillway.example.com"
+                )
+        return entries
+
+    @field_validator("allowed_networks")
+    @classmethod
+    def _check_allowed_networks(cls, entries: list[str]) -> list[str]:
+        for entry in entries:
+            parse_allowed_network(entry)
+        return entries
 
 
 class AnthropicConfig(BaseModel):

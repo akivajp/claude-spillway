@@ -39,4 +39,9 @@ def run_server(settings: Settings, config_path: Path | None = None) -> None:
         port=settings.listen.port,
         log_level=settings.log_level.lower(),
         timeout_graceful_shutdown=_SHUTDOWN_GRACE_SECONDS,
+        # 既定(True)では、127.0.0.1 からの接続の相手のアドレスが X-Forwarded-For の
+        # 値に置き換わる。listen.allowed_networks はヘッダーではなく実際の相手で判定する。
+        # By default, X-Forwarded-For replaces the peer's address on connections
+        # from 127.0.0.1. listen.allowed_networks must judge the real peer.
+        proxy_headers=False,
     )

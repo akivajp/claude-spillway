@@ -6,13 +6,15 @@ Claude Codeから見て ``ANTHROPIC_BASE_URL`` の向き先となるFastAPIア�
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from importlib import resources
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -30,6 +32,7 @@ from .backends import ClientGoneError, ProxyBackends, to_streaming_response
 from .config import Settings
 from .i18n import get_language, negotiate_language, set_language, supported_languages, t
 from .models import DirectModelRegistry
+from .networks import AllowedNetworks, NetworkFilterMiddleware
 from .profiles import AccountsConfigWatcher, profile_names_by_account
 from .quota import (
     OLLAMA_PAYMENT_RETRY_SECONDS,
@@ -59,6 +62,25 @@ _FAILOVER_PATH = "v1/messages"
 #: 常にAnthropicへ送る。選択中のモデルをAnthropicが知らない場合の扱いは
 #: :func:`_direct_count_tokens_body` を参照。
 _COUNT_TOKENS_PATH = "v1/messages/count_tokens"
+
+#: Endings of names nobody can first serve a page from and then aim at another
+#: address. All but ``ts.net`` do not exist in public DNS. Anyone can get a name
+#: under ``ts.net`` (Tailscale), but Tailscale decides which address it has.
+#:
+#: 自分のサーバーでページを配ってから向き先を変える、ということが誰にもできない名前の
+#: 末尾。``ts.net`` 以外は公開のDNSに存在しない。``ts.net`` (Tailscale)の名前は誰でも
+#: 取れるが、向き先のアドレスはTailscaleが決める。
+_LOCAL_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+    ".home",
+    ".corp",
+    ".test",
+    ".ts.net",
+)
 
 _STARTED_AT = time.time()
 
@@ -258,6 +280,62 @@ def _from_another_web_page(request: Request) -> bool:
     return scheme in ("http", "https") and host != request.headers.get("host", "").lower()
 
 
+def _host_name(host: str) -> str:
+    """The name in a ``Host`` header: lower case, no port, no trailing dot; "" if unreadable.
+
+    ``Host`` ヘッダーの中の名前。小文字にし、ポートと末尾のドットを除く。読めなければ空。
+    """
+    if any(char in host for char in "/?#@\\"):
+        return ""
+    try:
+        return (urlsplit(f"//{host}").hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _is_trusted_host(host: str | None, allowed_hosts: Iterable[str]) -> bool:
+    """Whether ``Host`` holds a name that DNS rebinding cannot produce.
+
+    A website can point its own domain name at this machine; its pages then
+    count as the proxy's own, and ``Origin`` matches ``Host``. That takes a
+    name whose address the attacker decides, so IP addresses, names without a
+    dot and :data:`_LOCAL_SUFFIXES` are safe. Browsers always send ``Host``,
+    and ``X-Forwarded-Host`` is ignored since such a page could set it.
+
+    ``Host`` が、DNSリバインディングでは現れない名前かどうか。
+    Webサイトは自分のドメイン名の向き先をこの機械に変えられる。するとそのページは
+    プロキシ自身のページとして扱われ、``Origin`` も ``Host`` と一致する。これには
+    攻撃者が向き先を決められる名前が必要なので、IPアドレス・ドットの無い名前・
+    :data:`_LOCAL_SUFFIXES` は安全とみなす。ブラウザは必ず ``Host`` を送る。
+    ``X-Forwarded-Host`` はそうしたページからも付けられるため見ない。
+    """
+    if not host:
+        return True
+    name = _host_name(host)
+    if not name:
+        return False
+    if "." not in name or name.endswith(_LOCAL_SUFFIXES):
+        return True
+    if name in {_host_name(allowed) for allowed in allowed_hosts}:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def _forbidden(message: str) -> JSONResponse:
+    """A 403 in the shape of an Anthropic API error, which Claude Code can display.
+
+    Claude Codeが表示できる、Anthropic APIのエラーの形をした403。
+    """
+    return JSONResponse(
+        {"type": "error", "error": {"type": "permission_error", "message": message}},
+        status_code=403,
+    )
+
+
 def _anthropic_status(tracker: QuotaTracker) -> dict[str, object]:
     """Describe one tracker's latest Anthropic reading for the status endpoint.
 
@@ -432,6 +510,20 @@ def create_app(
     app.state.direct_models = direct_models
     app.state.settings = settings
 
+    if settings.listen.allowed_networks:
+        # どの経路よりも先に確かめるよう、ルートごとではなくミドルウェアで掛ける。
+        # A middleware rather than a check per route, so that no path is left out.
+        app.add_middleware(
+            NetworkFilterMiddleware,
+            allowed=AllowedNetworks(settings.listen.allowed_networks),
+            refusal=_forbidden(
+                "claude-spillway does not accept connections from this address. To allow it, add it "
+                'to listen.allowed_networks in the claude-spillway config ("loopback" for the machine '
+                'the proxy runs on) and restart it. If you connect over Tailscale and "tailscale" is '
+                "already there, the proxy's log says why it was refused."
+            ),
+        )
+
     # プロファイルの識別子はファイルから読むため、ステータスの取得のたびには読まず、
     # 追跡中のアカウントの顔ぶれが変わるか、一定時間が経ったときだけ読み直す。
     # Profile identities come from files, so they are not re-read on every
@@ -452,12 +544,29 @@ def create_app(
             )
         return names_cache["names"]  # type: ignore[return-value]
 
+    def _refuse_unknown_host(request: Request) -> JSONResponse | None:
+        """The refusal for a request under a domain name nobody vouched for, else ``None``.
+
+        誰も許可していないドメイン名で届いたリクエストへの拒否の応答。問題なければ ``None``。
+        """
+        host = request.headers.get("host")
+        if _is_trusted_host(host, (*settings.listen.allowed_hosts, settings.listen.host)):
+            return None
+        logger.warning("refused a request for the unknown host name %r", host)
+        return _forbidden(
+            f"claude-spillway does not know the host name {host}. If it is yours, add it to "
+            "listen.allowed_hosts in the claude-spillway config (without the port) and restart it. "
+            "Opening it by IP address works without that."
+        )
+
     @app.get("/_spillway/status")
-    async def status() -> JSONResponse:
+    async def status(request: Request) -> JSONResponse:
         """Monitoring endpoint (used by the TUI) reporting mode and quota readings.
 
         現在のバックエンドモードやquota観測値を返す監視用エンドポイント(TUIから利用)。
         """
+        if (refusal := _refuse_unknown_host(request)) is not None:
+            return refusal
         # 最上位の mode / reason / anthropic は、直近にリクエストを送ってきた
         # アカウントのもの。アカウントが1つだけなら従来とまったく同じ内容になる。
         # 全アカウントの内訳は accounts に並べる。
@@ -585,11 +694,13 @@ def create_app(
     # first and relay the request to Anthropic.
     @app.get("/_spillway", include_in_schema=False)
     @app.get("/_spillway/", include_in_schema=False)
-    async def dashboard(request: Request) -> HTMLResponse:
+    async def dashboard(request: Request) -> Response:
         """Serve the browser dashboard that renders the status endpoint.
 
         ステータスAPIを可視化するブラウザ用ダッシュボードを返す。
         """
+        if (refusal := _refuse_unknown_host(request)) is not None:
+            return refusal
         # ブラウザの希望言語を優先する。このプロセスは通常systemdユーザーサービス
         # として動いており、その LANG は利用者のロケールを反映しない(C.UTF-8 になる)。
         # 該当が無ければプロセスのロケールに戻す。
@@ -659,16 +770,15 @@ def create_app(
     async def proxy(full_path: str, request: Request) -> Response:
         if _from_another_web_page(request):
             logger.warning("refused a request sent by a web page (origin %r)", request.headers["origin"])
-            return JSONResponse(
-                {
-                    "type": "error",
-                    "error": {
-                        "type": "permission_error",
-                        "message": "claude-spillway does not accept requests from other web pages",
-                    },
-                },
-                status_code=403,
-            )
+            return _forbidden("claude-spillway does not accept requests from other web pages")
+        # ホスト名を確かめるのは Origin があるときだけにする。Ollamaの枠を使えるのは
+        # POSTだけで、ブラウザはPOSTに必ず Origin を付ける。Claude Codeは付けないので、
+        # どんな名前のプロキシを経由していても、更新でつながらなくなることがない。
+        # The host name matters only when there is an Origin: only a POST can
+        # spend the Ollama quota, and browsers put an Origin on every POST.
+        # Claude Code sends none, so it keeps working under any name.
+        if "origin" in request.headers and (refusal := _refuse_unknown_host(request)) is not None:
+            return refusal
         body = await request.body()
         header_map = {k.lower(): v for k, v in request.headers.items()}
 

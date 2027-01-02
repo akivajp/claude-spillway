@@ -12,6 +12,35 @@
 listen:
   host: 127.0.0.1
   port: 8787
+  # Domain names you open the dashboard under, such as that of a reverse proxy.
+  # Other domain names are refused, since a website could point its own at this
+  # machine (DNS rebinding). IP addresses, names without a dot, local names such
+  # as *.local, *.lan and host.docker.internal, and *.ts.net (Tailscale) need no
+  # entry.
+  # Claude Code itself can connect under any name.
+  # ダッシュボードを開くのに使うドメイン名(リバースプロキシの名前など)。
+  # Webサイトが自分のドメイン名の向き先をこの機械に変える攻撃(DNSリバインディング)を
+  # 防ぐため、ほかのドメイン名は断ります。IPアドレス、ドットの無い名前、*.local・*.lan・
+  # host.docker.internal などのローカルな名前、*.ts.net (Tailscale)は書かなくても使えます。
+  # Claude Code自体は、どの名前でも接続できます。
+  # allowed_hosts:
+  #   - spillway.example.com
+  # Who may connect. The proxy has no authentication, so set this when host is
+  # 0.0.0.0. Empty (the default) lets in everyone who can reach the port.
+  #   loopback  : this machine itself. Keep it, or Claude Code here is refused at 127.0.0.1.
+  #               Also covers tailscale serve, Funnel and reverse proxies on this machine.
+  #   tailscale : every device on your tailnet, shared ones included (narrow it with ACLs).
+  #   otherwise : a CIDR range
+  # 接続を受け入れる相手。このプロキシには認証が無いため、host を 0.0.0.0 にするときは
+  # 設定してください。空(既定)なら、ポートに届く相手をすべて受け入れます。
+  #   loopback  : この機械自身。外すと、この機械のClaude Codeが 127.0.0.1 に接続しても断ります。
+  #               tailscale serve・Funnel・この機械のリバースプロキシ経由の接続も含みます。
+  #   tailscale : tailnetの全機器。共有された機器も含みます(範囲はACLで絞ってください)。
+  #   それ以外  : CIDRで書きます。
+  # allowed_networks:
+  #   - loopback
+  #   - tailscale
+  #   - 192.168.1.0/24
 
 anthropic:
   # Whatever auth header Claude Code sends (x-api-key or an OAuth bearer

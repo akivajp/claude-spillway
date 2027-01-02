@@ -7,9 +7,12 @@ import fnmatch
 import json
 import logging
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 
+from pydantic import ValidationError
 from rich.console import Console
 from rich.logging import RichHandler
 
@@ -19,6 +22,7 @@ from .i18n import t
 # login.py は Playwright を読み込まない(実行時に遅延 import する)ため、定数の参照は安全。
 # login.py imports Playwright lazily, so pulling a constant from it here is safe.
 from .login import BROWSER_CHANNELS
+from .networks import AllowedNetworks
 
 console = Console()
 
@@ -175,8 +179,8 @@ def _run_serve(args: argparse.Namespace) -> None:
     else:
         config_display = f"{config_path} {t('cli.config.none')}"
 
-    settings = Settings.load(config_path)
-    settings = _apply_overrides(settings, args)
+    with _config_mistakes_explained(config_display):
+        settings = _apply_overrides(Settings.load(config_path), args)
     _setup_logging(settings.log_level)
 
     # The startup banner only prints field names and values, so it stays
@@ -185,6 +189,8 @@ def _run_serve(args: argparse.Namespace) -> None:
     console.rule("[bold cyan]claude-spillway[/bold cyan]")
     console.print(f"config         : {config_display}")
     console.print(f"listen         : {settings.listen.host}:{settings.listen.port}")
+    if settings.listen.allowed_networks:
+        console.print(f"allowed from   : {', '.join(settings.listen.allowed_networks)}")
     console.print(
         f"dashboard      : http://{settings.listen.host}:{settings.listen.port}/_spillway/"
     )
@@ -197,10 +203,44 @@ def _run_serve(args: argparse.Namespace) -> None:
     console.print(f"probe interval : {settings.quota.probe_interval_seconds}s")
     if not settings.ollama.api_key:
         console.print(f"[yellow]{t('cli.warn.no_ollama_key')}[/yellow]")
+    allowed_networks = settings.listen.allowed_networks
+    # IPv6のアドレスで待ち受けると、127.0.0.1 ではつながらない。
+    # Listening on an IPv6 address leaves 127.0.0.1 out.
+    loopback = "::1" if ":" in settings.listen.host else "127.0.0.1"
+    if allowed_networks and not AllowedNetworks(allowed_networks).accepts_loopback(loopback):
+        console.print(f"[yellow]{t('cli.warn.no_loopback', address=loopback)}[/yellow]")
 
     from .server import run_server
 
     run_server(settings, config_path=config_path)
+
+
+@contextmanager
+def _config_mistakes_explained(config_display: str) -> Iterator[None]:
+    """Exit with code 2, naming the wrong fields, if the config fails validation inside.
+
+    Without this the reason is buried under a traceback.
+
+    中で設定の検証に失敗したら、誤りのある項目と理由を示して終了コード2で終わる。
+    これが無いと、理由がトレースバックに埋もれる。
+    """
+    try:
+        yield
+    except ValidationError as exc:
+        console.print(f"[red]{t('cli.error.config_invalid', path=config_display)}[/red]")
+        for error in exc.errors():
+            field = ".".join(str(part) for part in error["loc"])
+            console.print(f"  {field}: {error['msg']}", markup=False, highlight=False)
+        sys.exit(2)
+
+
+def _read_settings(config_path: Path | None) -> Settings:
+    """``Settings.load`` for the subcommands, explaining mistakes in the config.
+
+    サブコマンド用の ``Settings.load``。設定に誤りがあれば説明して終わる。
+    """
+    with _config_mistakes_explained(str(config_path or t("cli.config.none"))):
+        return Settings.load(config_path)
 
 
 def _load_settings(config_path: Path | None) -> Settings:
@@ -211,7 +251,7 @@ def _load_settings(config_path: Path | None) -> Settings:
     resolved = resolve_config_path(config_path)
     if resolved is not None and not resolved.exists():
         console.print(f"[yellow]{t('cli.warn.config_missing', path=resolved)}[/yellow]")
-    return Settings.load(resolved)
+    return _read_settings(resolved)
 
 
 def _fetch_ollama_models(settings: Settings) -> list[str] | None:
@@ -547,7 +587,7 @@ def _run_account_add(args: argparse.Namespace) -> None:
     # 設定ファイルが無ければ、OS標準の場所に新しく作る。
     # Without a config file, a new one is started in the OS-standard place.
     config_path = resolve_config_path(args.config) or (user_config_dir() / CONFIG_FILE_NAME)
-    settings = Settings.load(config_path)
+    settings = _read_settings(config_path)
     existing = settings.accounts.profiles
 
     profile_dir = (
@@ -645,7 +685,7 @@ def _run_account_freeze(args: argparse.Namespace, frozen: bool) -> None:
     if config_path is None or not config_path.exists():
         console.print(f"[yellow]{t('cli.account.not_configured')}[/yellow]")
         raise SystemExit(1)
-    settings = Settings.load(config_path)
+    settings = _read_settings(config_path)
     accounts = settings.accounts
     profile = next((p for p in accounts.profiles if p.name == name), None)
     if profile is None:

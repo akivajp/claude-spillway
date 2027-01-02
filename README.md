@@ -67,7 +67,14 @@ Claude Code --ANTHROPIC_BASE_URL--> claude-spillway --> Anthropic API
   Bearer`, not `x-api-key` — see
   [ollama/ollama#16922](https://github.com/ollama/ollama/issues/16922)).
 - Because the proxy adds that key itself, it refuses requests a browser sends
-  on behalf of another web page (a foreign `Origin` header) with a 403.
+  on behalf of another web page (a foreign `Origin` header) with a 403. The
+  same goes for the dashboard and any browser request under a domain name it
+  does not know, because a website can point its own name at your machine
+  (DNS rebinding). If you open the dashboard through a reverse proxy with a
+  domain of its own, or use that name with `monitor --host`, add it to
+  `listen.allowed_hosts`. IP addresses, names without a dot, local names
+  (`*.local`, `*.lan`, `*.internal`, …) and `*.ts.net` need no entry, and
+  Claude Code can connect under any name.
 - A background probe reads your quota from the OAuth usage endpoint — the one
   Claude Code itself reads for `/usage` — which **consumes no quota** and also
   reports when each window resets. Once the remaining ratio climbs back above
@@ -464,6 +471,8 @@ If neither exists, claude-spillway starts on its built-in defaults. Key fields:
 | Field | Default | Description |
 |---|---|---|
 | `listen.host` / `listen.port` | `127.0.0.1` / `8787` | Where claude-spillway listens |
+| `listen.allowed_hosts` | `[]` | Domain names under which the dashboard and `monitor --host` may be used, e.g. that of a reverse proxy |
+| `listen.allowed_networks` | `[]` | Who may connect: `loopback`, `tailscale` or CIDR ranges. Empty means everyone; see [Using it from other machines](#using-it-from-other-machines) |
 | `anthropic.base_url` | `https://api.anthropic.com` | Anthropic API endpoint |
 | `ollama.base_url` | `https://ollama.com` | Ollama Cloud endpoint |
 | `ollama.api_key` | — | Ollama Cloud API key (supports `${ENV_VAR}`) |
@@ -499,6 +508,50 @@ CLI flags on `claude-spillway serve` (`--host`, `--port`,
 override the config file. Run `claude-spillway --help` /
 `claude-spillway serve --help` / `claude-spillway models --help` /
 `claude-spillway monitor --help` for details.
+
+### Using it from other machines
+
+By default only the same machine can connect. To use the proxy from other
+machines, set `listen.host` to `0.0.0.0`. **The proxy has no authentication, so
+on its own that opens it to everyone on your LAN** — and since the proxy adds
+your Ollama Cloud API key itself, they could spend your Ollama quota. Use
+`listen.allowed_networks` to limit who gets in:
+
+```yaml
+listen:
+  host: 0.0.0.0
+  port: 8787
+  allowed_networks:
+    - loopback          # this machine itself (127.0.0.1 etc.)
+    - tailscale         # over Tailscale
+    # - 192.168.1.0/24  # the LAN, if you want it
+```
+
+Connections from anywhere else get a 403 on every path: the relay, the
+dashboard and the status API. Without `loopback`, Claude Code on this machine
+is refused at `127.0.0.1` too, so `serve` warns about that at startup.
+
+From machines on your [Tailscale](https://tailscale.com/) network,
+`http://100.x.y.z:8787`, `http://hostname:8787` and
+`http://hostname.your-tailnet.ts.net:8787` all work without an entry in
+`allowed_hosts`. Only other names, such as a domain of your own, need to be
+added there before the dashboard opens under them.
+
+If you allow `tailscale`, keep in mind:
+
+- Every device that can reach this machine over the tailnet, including shared
+  ones, can use the proxy without authentication. Use Tailscale's ACLs to
+  narrow that down.
+- Connections from this machine to its own `100.x.y.z` count as `loopback`, not
+  `tailscale`. So do those through `tailscale serve`, Funnel or a reverse proxy
+  on this machine: allowing `loopback` lets in whoever is behind them. **Funnel
+  publishes to the whole internet: do not use it with this proxy.**
+- Whether an address is Tailscale's is checked against the network interfaces
+  on Linux, and with the `tailscale ip` command elsewhere. Replies must also go
+  out through Tailscale, which keeps out LAN machines that merely claim a
+  `100.x.y.z` address. If this cannot be confirmed, the connection is refused
+  and the proxy's log says why. Outside Linux, make sure the proxy can run
+  `tailscale`.
 
 ### Interface language
 

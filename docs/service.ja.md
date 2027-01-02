@@ -103,7 +103,7 @@ $EDITOR ~/.config/claude-spillway/config.yaml
 systemctl --user restart claude-spillway
 ```
 
-全項目は [config.example.yaml](../config.example.yaml) を参照してください。
+全項目は [config.example.yaml](../config.example.yaml) を参照してください。Tailscale や LAN のほかの機器からも使う場合は、[README の「ほかの機器から使う」](../README.ja.md#ほかの機器から使う) を参照してください。
 
 ### 複数マシンでの共有
 
